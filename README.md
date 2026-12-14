@@ -1,13 +1,18 @@
 # OctoSniper
 
-![OctoSniper banner](https://github.com/user-attachments/assets/c9ff5adc-7f55-45e2-bad1-11ac2c397dc0)
-
 OctoSniper is a Rust terminal app for scheduling name changes on existing Minecraft Java Edition profiles. Open the red-and-magenta multi-tool menu to preview a schedule, check your accounts, or practice with an offline simulation.
 
-##  Recommended Proxies
+## Recommended Proxies
 
-Heres a list of recommended proxies:
-1. [Maskify](https://maskify.su/) (Anonymous, no logs, crypto only)
+Here is a list of recommended proxy providers for Name Sniper. These are independent recommendations based on their features and suitability. This list is non-promotional; no providers have paid for placement or endorsement.
+
+1. [Maskify](https://maskify.su/) - Anonymous proxy service with a no-logs policy and cryptocurrency-only payments.
+2. [Webshare](https://www.webshare.io/) - Offers residential, datacenter, and static residential proxies with flexible plans.
+3. [IPRoyal](https://iproyal.com/) - Provides residential, datacenter, and ISP proxies with flexible bandwidth options.
+4. [Proxy6](https://proxy6.net/) - Offers IPv4 and IPv6 datacenter proxies with flexible cheap rental periods with no-logs policy.
+5. [SOAX](https://soax.com/) - Provides residential and mobile proxies with location-based targeting.
+
+Disclaimer: These recommendations are not sponsored or affiliated with Name Sniper. Provider features, pricing, performance, and privacy policies may change, so do your own research before choosing a service.
 
 ## Get started
 
@@ -21,7 +26,7 @@ cargo build --locked --release
 
 Open `target\release\octosniper.exe` on Windows or run `./target/release/octosniper` on Linux or macOS. To put `octosniper` on your PATH, run `cargo install --locked --path .` from the checkout.
 
-Rust release ZIPs include the executable, license, README, and starter lists. Choose Windows x64, Linux x64, or macOS ARM64. A branch push also builds test ZIPs under Actions. [GitHub Releases](https://github.com/zwroe/OctoSniper/releases) · [GitHub Actions](https://github.com/zwroe/OctoSniper/actions)
+Rust release ZIPs include the executable, license, README, and starter lists. Choose Windows x64, Linux x64, or macOS ARM64. A branch push also builds test ZIPs under Actions. [GitHub Releases](https://github.com/uv1c/OctoSniper/releases) · [GitHub Actions](https://github.com/uv1c/OctoSniper/actions)
 
 ### Use the menu
 
@@ -113,10 +118,6 @@ octosniper snipe TargetName --live --tokens-file tokens.txt --account 01234567-8
 
 Live runs print a log path with the schedule, clock checks, dispatch timing, and per-profile results. On Windows, the default directory is `%LOCALAPPDATA%\OctoSniper\logs`. Logs exclude bearer tokens and proxy credentials.
 
-## Moving from Python
-
-Use the guided menu in place of `python Main.py easy`. For scripts, replace `python Main.py snipe-at` with `octosniper snipe NAME --at TIME`. You can reuse the old `tokens.txt` and HTTP(S) `proxies.txt` files in the new checkers. [Python v3.0.0 release](https://github.com/zwroe/OctoSniper/releases/tag/v3.0.0)
-
 ## Development
 
 ```sh
@@ -128,3 +129,10 @@ cargo test --locked --all-targets
 GitHub Actions runs these checks on Linux, Windows, and macOS. [MIT license](LICENSE)
 
 To publish a Rust release, push a new tag matching the version in `Cargo.toml`, such as `v1.0.0-rc.1`. The release workflow builds all three ZIPs, extracts each one, and runs `simulate` from the extracted binary before publishing the packages and `SHA256SUMS`. It marks release candidate tags as prereleases. [Release workflow](.github/workflows/release.yml)
+
+## Disclaimer
+OctoSniper is an independent, third-party software project developed and distributed without any affiliation, association, authorization, endorsement, or sponsorship from Mojang Studios, Microsoft Corporation, or their respective subsidiaries and affiliates.
+
+Minecraft and all related names, trademarks, logos, and intellectual property are the exclusive property of their respective owners. Their use in connection with this project is solely for identification purposes and does not imply any official relationship, partnership, or approval.
+
+OctoSniper is distributed under the MIT License. The software is provided without warranty of any kind, express or implied, subject to the terms and conditions of the MIT License. Users are responsible for ensuring their use of the software complies with applicable laws and third-party terms of service.
