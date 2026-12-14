@@ -1,0 +1,6 @@
+# Copy this file to tokens.txt beside the OctoSniper executable.
+# Add one Minecraft Services bearer token per line. The Bearer prefix is optional.
+# Keep tokens.txt private.
+#
+# Example entry
+# Bearer replace-with-your-minecraft-services-token

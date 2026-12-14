@@ -1,0 +1,9 @@
+# Copy this file to proxies.txt beside the OctoSniper executable.
+# Add one HTTP or HTTPS proxy per line. Percent-encode reserved characters in credentials.
+# Keep proxies.txt private if it contains credentials.
+#
+# Example entries
+# proxy.example:8080
+# http://example-user:example-password@proxy.example:8080
+# proxy.example:8080@example-user:example-password
+# https://proxy.example:8443
