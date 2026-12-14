@@ -19,7 +19,7 @@ use octosniper::{
     snipe::{
         self, LiveAccount, ScheduledRun,
         setup::{self, TimeSource},
-        watch::{self, WatchOptions, WatchTarget},
+        watch::{self, DropWatch, WatchOptions, WatchTarget, WindowSource},
     },
     timing::{plan::MIN_INTERVAL, sync},
 };
@@ -33,7 +33,8 @@ use tokio::sync::oneshot;
 #[serde(rename_all = "camelCase")]
 struct SnipeForm {
     name: String,
-    /// `exact`, `namemc`, `threename`, `soon` or `watch`.
+    /// `exact`, `namemc`, `threename`, `soon`, `watch`, or the drop-window
+    /// trackers `watchnamemc` and `watchthreename`.
     timing: String,
     #[serde(default)]
     exact: String,
@@ -370,34 +371,50 @@ async fn snipe_job(
     };
     setup::check_name(&form.name)?;
 
-    if form.timing == "watch" {
+    let every = Duration::from_secs(form.every_secs).max(MIN_INTERVAL);
+    let window = match form.timing.as_str() {
+        "watchnamemc" => Some(WindowSource::NameMc {
+            first: form.first.clone(),
+            last: form.last.clone(),
+            zone: form.zone.clone(),
+        }),
+        "watchthreename" => Some(WindowSource::ThreeName),
+        _ => None,
+    };
+    if form.timing == "watch" || window.is_some() {
         let options = WatchOptions {
-            every: Duration::from_secs(form.every_secs).max(MIN_INTERVAL),
+            every,
             limit: Duration::from_secs(form.watch_minutes * 60),
         };
-        options.validate()?;
+        let tracking = match window {
+            Some(source) => {
+                let tracking = DropWatch {
+                    every,
+                    ..DropWatch::new(watch::resolve_window(&form.name, source, reporter).await?)
+                };
+                tracking.validate(chrono::Utc::now())?;
+                Some(tracking)
+            }
+            None => {
+                options.validate()?;
+                None
+            }
+        };
+        let start = async |target: WatchTarget<'_>| match &tracking {
+            Some(tracking) => {
+                watch::run_window(&form.name, target, tracking, reporter, cancel).await
+            }
+            None => watch::run(&form.name, target, &options, reporter, cancel).await,
+        };
         if !form.live {
             let checker = checker(&form.tokens_file, form.token.clone(), reporter).await?;
-            return watch::run(
-                &form.name,
-                WatchTarget::Notify { checker: &checker },
-                &options,
-                reporter,
-                cancel,
-            )
-            .await;
+            return start(WatchTarget::Notify { checker: &checker }).await;
         }
         let accounts = live_accounts(&form, reporter).await?;
         announce(&accounts, reporter);
-        return watch::run(
-            &form.name,
-            WatchTarget::Claim {
-                accounts: &accounts,
-            },
-            &options,
-            reporter,
-            cancel,
-        )
+        return start(WatchTarget::Claim {
+            accounts: &accounts,
+        })
         .await;
     }
 

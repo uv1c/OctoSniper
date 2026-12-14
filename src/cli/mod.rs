@@ -25,7 +25,7 @@ use octosniper::{
     report::{Reporter, Session},
     snipe::{
         self, LiveAccount, ScheduledRun, setup,
-        watch::{self, WatchOptions, WatchTarget},
+        watch::{self, DropWatch, WatchOptions, WatchTarget, WindowSource},
     },
     timing::{NAMEMC_GUARD, Plan, Timing, sync},
 };
@@ -83,16 +83,29 @@ enum Command {
         #[command(flatten)]
         source: AccountSource,
     },
-    /// Poll a name and report or claim it as soon as it becomes available
+    /// Poll a name and report or claim it as soon as it becomes available.
+    /// With --at or --three-name, track it through its drop window
     Watch {
         #[arg(value_parser = parse_name)]
         name: String,
-        /// Seconds between availability checks (10 minimum)
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(10..=3600))]
-        every: u16,
-        /// Give up after this many minutes (up to 7 days)
-        #[arg(long, default_value_t = 1440, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=10080))]
-        minutes: u32,
+        /// Drop window start, as RFC 3339 with an offset or Unix milliseconds
+        #[arg(long, value_parser = parse_time, value_name = "TIME", conflicts_with = "three_name")]
+        at: Option<DateTime<Utc>>,
+        /// Drop window end. Requires --at
+        #[arg(long, requires = "at", value_parser = parse_time, value_name = "TIME")]
+        until: Option<DateTime<Utc>>,
+        /// Track the 3NAME drop window estimate (three-character names)
+        #[arg(long = "three-name")]
+        three_name: bool,
+        /// Seconds of polling before a drop window opens and after it closes
+        #[arg(long, default_value_t = 180, value_name = "SECONDS", value_parser = clap::value_parser!(u16).range(0..=1800))]
+        guard: u16,
+        /// Seconds between availability checks (10 minimum). Default 30, or 10 in a drop window
+        #[arg(long, value_parser = clap::value_parser!(u16).range(10..=3600))]
+        every: Option<u16>,
+        /// Give up after this many minutes (up to 7 days, default 1440). Not with a drop window
+        #[arg(long, value_name = "MINUTES", conflicts_with_all = ["at", "three_name"], value_parser = clap::value_parser!(u32).range(1..=10080))]
+        minutes: Option<u32>,
         /// Claim the name when it frees up. Without it, watch only reports
         #[arg(long)]
         live: bool,
@@ -529,18 +542,41 @@ async fn snipe_command(
     snipe::run_scheduled(run, &Terminal, ctrl_c()).await
 }
 
+struct WatchArgs {
+    window: Option<WindowSource>,
+    guard: u16,
+    every: Option<u16>,
+    minutes: Option<u32>,
+}
+
 async fn watch_command(
     name: String,
-    every: u16,
-    minutes: u32,
+    args: WatchArgs,
     live: bool,
     source: AccountSource,
 ) -> Result<RunStatus> {
+    let seconds = |value: u16| Duration::from_secs(u64::from(value));
     let options = WatchOptions {
-        every: Duration::from_secs(u64::from(every)),
-        limit: Duration::from_secs(u64::from(minutes) * 60),
+        every: args.every.map_or(watch::DEFAULT_EVERY, seconds),
+        limit: Duration::from_secs(u64::from(args.minutes.unwrap_or(1440)) * 60),
     };
     options.validate()?;
+    let tracking = match args.window {
+        Some(window) => {
+            let tracking = DropWatch {
+                window: watch::resolve_window(&name, window, &Terminal).await?,
+                every: args.every.map_or(watch::WINDOW_EVERY, seconds),
+                guard: seconds(args.guard),
+            };
+            tracking.validate(Utc::now())?;
+            Some(tracking)
+        }
+        None => None,
+    };
+    let start = async |target: WatchTarget<'_>| match &tracking {
+        Some(tracking) => watch::run_window(&name, target, tracking, &Terminal, ctrl_c()).await,
+        None => watch::run(&name, target, &options, &Terminal, ctrl_c()).await,
+    };
     if live {
         ensure!(
             !source.is_empty(),
@@ -548,27 +584,14 @@ async fn watch_command(
         );
         validate_live_selection(&source, 1)?;
         let accounts = load_live_accounts(&source, &name, &Terminal).await?;
-        watch::run(
-            &name,
-            WatchTarget::Claim {
-                accounts: &accounts,
-            },
-            &options,
-            &Terminal,
-            ctrl_c(),
-        )
+        start(WatchTarget::Claim {
+            accounts: &accounts,
+        })
         .await
     } else {
         let checker = watch_checker(&source).await?;
         println!("Report-only watch. Add --live to claim the name when it frees up.");
-        watch::run(
-            &name,
-            WatchTarget::Notify { checker: &checker },
-            &options,
-            &Terminal,
-            ctrl_c(),
-        )
-        .await
+        start(WatchTarget::Notify { checker: &checker }).await
     }
 }
 
@@ -613,11 +636,28 @@ async fn run(cli: Cli) -> Result<RunStatus> {
         }) => snipe_command(name, times, attempts, interval, lead, live, source).await,
         Some(Command::Watch {
             name,
+            at,
+            until,
+            three_name,
+            guard,
             every,
             minutes,
             live,
             source,
-        }) => watch_command(name, every, minutes, live, source).await,
+        }) => {
+            let window = match (at, three_name) {
+                (Some(start), _) => Some(WindowSource::Manual { start, end: until }),
+                (None, true) => Some(WindowSource::ThreeName),
+                (None, false) => None,
+            };
+            let args = WatchArgs {
+                window,
+                guard,
+                every,
+                minutes,
+            };
+            watch_command(name, args, live, source).await
+        }
         Some(Command::Available { name, token_stdin }) => availability(&name, token_stdin).await,
         Some(Command::Lookup { name }) => lookup(&name).await,
         Some(Command::Check { token_stdin }) => check_account(token_stdin).await,

@@ -50,7 +50,32 @@ octosniper watch TargetName --live --tokens-file tokens.txt          # claim
 octosniper watch TargetName --live --new-profile --every 15 --minutes 720
 ```
 
-Accounts are verified and the claim requests built before the first check, then re-verified every 15 minutes, so a claim goes out the moment the name frees up. A blocked name (`NOT_ALLOWED`) stops the watch. An HTTP 429 pauses checks for the time Minecraft asks. Five failed checks in a row stop the run.
+Accounts are verified and the claim requests built before the first check, then re-verified every 15 minutes, so a claim goes out the moment the name frees up. A blocked name (`NOT_ALLOWED`) stops the watch. Five failed checks in a row stop the run.
+
+### Tracking a drop window
+
+A dropping name is released at an unpredictable moment inside its drop window. Instead of firing at planned times, `watch` can track the name through the window and claim it the moment a check comes back `AVAILABLE`:
+
+```sh
+octosniper watch TargetName --live --tokens-file tokens.txt \
+  --at 2030-06-01T18:00:00Z --until 2030-06-01T18:20:00Z      # manual window
+octosniper watch Ab9 --live --tokens-file tokens.txt --three-name   # 3NAME estimate
+```
+
+In the menu (09) and the desktop app, pick a NameMC or 3NAME window instead.
+
+- Nothing is sent before the window. Accounts are verified a minute before polling starts.
+- Polling runs from `--guard` seconds (default 180) before the window opens to `--guard` seconds after it closes, every 10 seconds unless `--every` says otherwise.
+- The window can be up to 7 days ahead. If it is already open, polling starts at once.
+- The window start is read against this computer's clock; the guard covers ordinary drift.
+
+### Rate limits in watch mode
+
+Rate limits are waited out, never worked around (no proxy or token rotation):
+
+- An HTTP 429 on a check pauses checks for the Retry-After time. Without one, the pause doubles from 30 seconds up to 5 minutes, and resets after a normal answer.
+- An HTTP 429 on the claim waits the same way, checks the name again, and claims again while it is still free: up to three claim rounds.
+- If a pause would run past the end of the tracking period, the run stops with exit code 3 (rate limited) rather than 1, so you know the drop may have been missed.
 
 ### Name lookups
 

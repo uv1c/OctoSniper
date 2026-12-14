@@ -18,7 +18,7 @@ use octosniper::{
     report::Session,
     snipe::{
         self, LiveAccount, ScheduledRun, setup,
-        watch::{self, WatchOptions, WatchTarget},
+        watch::{self, DropWatch, WatchOptions, WatchTarget, WindowSource},
     },
     timing::{Clock, NAMEMC_GUARD, Plan, Timing, sync},
 };
@@ -717,8 +717,10 @@ async fn name_lookup() -> Result<()> {
 
 async fn watch_name() -> Result<()> {
     section("WATCH A NAME");
-    println!("  Checks availability every 30 seconds for up to 24 hours.");
     let Some(name) = name_prompt()? else {
+        return Ok(());
+    };
+    let Some(tracking) = choose_watch_window(&name).await? else {
         return Ok(());
     };
     require_terminal()?;
@@ -726,17 +728,14 @@ async fn watch_name() -> Result<()> {
     menu_line!("  2  Claim it as soon as it frees up");
     menu_line!("  0  Back to main menu");
     let options = WatchOptions::default();
+    let start = async |target: WatchTarget<'_>| match &tracking {
+        Some(tracking) => watch::run_window(&name, target, tracking, &Terminal, ctrl_c()).await,
+        None => watch::run(&name, target, &options, &Terminal, ctrl_c()).await,
+    };
     match prompt("Choose 0–2 > ")?.as_deref() {
         Some("1") => {
             let checker = Minecraft::new(http::client()?, read_token(false)?)?;
-            watch::run(
-                &name,
-                WatchTarget::Notify { checker: &checker },
-                &options,
-                &Terminal,
-                ctrl_c(),
-            )
-            .await?;
+            start(WatchTarget::Notify { checker: &checker }).await?;
         }
         Some("2") => {
             let Some(accounts) = choose_live_accounts(&name).await? else {
@@ -750,18 +749,53 @@ async fn watch_name() -> Result<()> {
             if !confirmed()? {
                 return Ok(());
             }
-            watch::run(
-                &name,
-                WatchTarget::Claim {
-                    accounts: &accounts,
-                },
-                &options,
-                &Terminal,
-                ctrl_c(),
-            )
+            start(WatchTarget::Claim {
+                accounts: &accounts,
+            })
             .await?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Asks when the name drops. `Some(None)` means no known window: watch for 24 hours.
+async fn choose_watch_window(name: &str) -> Result<Option<Option<DropWatch>>> {
+    menu_line!("  1  No known drop time (check every 30 s for 24 h)");
+    menu_line!("  2  NameMC drop window (check every 10 s through the window)");
+    menu_line!("  3  3NAME estimate (three-character names)");
+    menu_line!("  0  Back to main menu");
+    let source = match prompt("Choose 0–3 > ")?.as_deref() {
+        Some("1") => return Ok(Some(None)),
+        Some("2") => {
+            println!("Paste the lines from NameMC's Drop Window. Example  11/9/2026 • 2:38:39 PM");
+            let Some(first) = prompt("First window line > ")?.filter(|line| !line.is_empty())
+            else {
+                return Ok(None);
+            };
+            let Some(last) = prompt("Last window line (Enter for one time) > ")? else {
+                return Ok(None);
+            };
+            let Some(zone) =
+                prompt("NameMC time zone (Enter for this computer, or UTC / ±HH:MM) > ")?
+            else {
+                return Ok(None);
+            };
+            WindowSource::NameMc { first, last, zone }
+        }
+        Some("3") => WindowSource::ThreeName,
+        _ => return Ok(None),
+    };
+    let tracking = match watch::resolve_window(name, source, &Terminal).await {
+        Ok(window) => DropWatch::new(window),
+        Err(error) => {
+            println!("{error:#}");
+            return Ok(None);
+        }
+    };
+    if let Err(error) = tracking.validate(chrono::Utc::now()) {
+        println!("{error:#}");
+        return Ok(None);
+    }
+    Ok(Some(Some(tracking)))
 }

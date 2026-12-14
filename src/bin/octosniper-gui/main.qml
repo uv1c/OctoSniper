@@ -26,7 +26,7 @@ ApplicationWindow {
     function snipeForm(live) {
         return JSON.stringify({
             name: nameField.text.trim(),
-            timing: timingBox.model[timingBox.currentIndex].key,
+            timing: timingBox.key,
             exact: exactField.text,
             first: firstField.text,
             last: lastField.text,
@@ -125,21 +125,29 @@ ApplicationWindow {
                 Label { text: "Timing" }
                 ComboBox {
                     id: timingBox
+                    // Watch modes poll availability; the rest send at planned times.
+                    readonly property string key: model[currentIndex].key
+                    readonly property bool watching: key.indexOf("watch") === 0
+                    readonly property bool usesNameMc: key === "namemc" || key === "watchnamemc"
                     Layout.fillWidth: true
                     textRole: "label"
                     model: [
                         { key: "exact", label: "Exact time" },
                         { key: "namemc", label: "NameMC drop window (guarded)" },
                         { key: "threename", label: "3NAME estimate (3-character names)" },
-                        { key: "watch", label: "Watch until available" },
+                        { key: "watchnamemc", label: "Track NameMC drop window until it drops" },
+                        { key: "watchthreename", label: "Track 3NAME drop window until it drops" },
+                        { key: "watch", label: "Watch until available (no known time)" },
                         { key: "soon", label: "Two minutes from now (test)" }
                     ]
+                    // Drop windows poll at the 10-second minimum; open-ended watches at 30.
+                    onKeyChanged: everyBox.value = key === "watch" ? 30 : 10
                 }
 
                 Label { text: "Time"; visible: exactField.visible }
                 TextField {
                     id: exactField
-                    visible: timingBox.currentIndex === 0
+                    visible: timingBox.key === "exact"
                     Layout.fillWidth: true
                     placeholderText: "2030-06-01T18:00:00.250Z or Unix milliseconds"
                     selectByMouse: true
@@ -148,7 +156,7 @@ ApplicationWindow {
                 Label { text: "First line"; visible: firstField.visible }
                 TextField {
                     id: firstField
-                    visible: timingBox.currentIndex === 1
+                    visible: timingBox.usesNameMc
                     Layout.fillWidth: true
                     placeholderText: "11/9/2026 • 2:38:39 PM"
                     selectByMouse: true
@@ -156,7 +164,7 @@ ApplicationWindow {
                 Label { text: "Last line"; visible: lastField.visible }
                 TextField {
                     id: lastField
-                    visible: timingBox.currentIndex === 1
+                    visible: timingBox.usesNameMc
                     Layout.fillWidth: true
                     placeholderText: "11/11/2026 • 10:18:24 AM (optional)"
                     selectByMouse: true
@@ -164,7 +172,7 @@ ApplicationWindow {
                 Label { text: "Time zone"; visible: zoneField.visible }
                 TextField {
                     id: zoneField
-                    visible: timingBox.currentIndex === 1
+                    visible: timingBox.usesNameMc
                     Layout.fillWidth: true
                     placeholderText: "Empty for this computer, UTC, or ±HH:MM"
                     selectByMouse: true
@@ -173,19 +181,19 @@ ApplicationWindow {
                 Label { text: "Check every (s)"; visible: everyBox.visible }
                 SpinBox {
                     id: everyBox
-                    visible: timingBox.currentIndex === 3
+                    visible: timingBox.watching
                     from: 10; to: 3600; value: 30; editable: true
                 }
                 Label { text: "Give up after (min)"; visible: minutesBox.visible }
                 SpinBox {
                     id: minutesBox
-                    visible: timingBox.currentIndex === 3
+                    visible: timingBox.key === "watch"
                     from: 1; to: 10080; value: 1440; editable: true
                 }
 
                 Label { text: "Lead (ms)"; visible: leadBox.visible }
                 RowLayout {
-                    visible: timingBox.currentIndex !== 3
+                    visible: !timingBox.watching
                     SpinBox {
                         id: leadBox
                         from: 0; to: 1000; value: 0; editable: true
@@ -202,12 +210,13 @@ ApplicationWindow {
                     Layout.columnSpan: 2
                     Button {
                         text: "Preview"
-                        enabled: !backend.busy && timingBox.currentIndex !== 3
+                        visible: !timingBox.watching
+                        enabled: !backend.busy
                         onClicked: backend.snipe(window.snipeForm(false))
                     }
                     Button {
                         text: "Watch (report only)"
-                        visible: timingBox.currentIndex === 3
+                        visible: timingBox.watching
                         enabled: !backend.busy
                         onClicked: backend.snipe(window.snipeForm(false))
                     }

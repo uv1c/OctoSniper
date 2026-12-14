@@ -44,7 +44,18 @@ octosniper snipe NAME [--at TIME [--until TIME]] [--attempts 1-3] [--interval 10
 
 ```
 octosniper watch NAME [--every 10-3600] [--minutes 1-10080] [--live] [ACCOUNTS]
+octosniper watch NAME (--at TIME [--until TIME] | --three-name) [--guard 0-1800] [--every 10-3600] [--live] [ACCOUNTS]
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--at`, `--until` | Track this drop window. Times are RFC 3339 with an offset, or Unix milliseconds. |
+| `--three-name` | Track the 3NAME drop window estimate (three-character names). |
+| `--guard` | Seconds of polling before the window opens and after it closes (default 180). |
+| `--every` | Seconds between checks: default 30, or 10 inside a drop window. |
+| `--minutes` | Without a window: give up after this long (default 1440). Not allowed with a window. |
+
+See [Tracking a drop window](methods.md#tracking-a-drop-window) and [Rate limits in watch mode](methods.md#rate-limits-in-watch-mode).
 
 Without `--live`, `watch` reports when the name becomes available and exits 0. It reads availability with `--tokens-file`'s first working token, `OCTOSNIPER_TOKEN`, `--token-stdin` or a prompt.
 

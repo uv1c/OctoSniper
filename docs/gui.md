@@ -11,6 +11,7 @@ Build instructions are in [Getting started](getting-started.md#desktop-app). The
   - *Exact time*: RFC 3339 with an offset, or Unix milliseconds.
   - *NameMC drop window*: paste the first and (optionally) last lines, plus the time zone.
   - *3NAME estimate*: three-character names only.
+  - *Track NameMC / 3NAME drop window*: polls every 10 seconds through the window (plus 3 minutes either side) and claims the moment the name is available. Uses the NameMC fields for NameMC windows.
   - *Watch until available*: the check interval and how long to keep watching.
   - *Two minutes from now*: a quick end-to-end test.
 - **Names:** look up a name's owner (no token needed) or ask Minecraft whether it is available.
