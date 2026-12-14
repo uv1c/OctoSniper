@@ -1,3 +1,10 @@
+//! A group of accounts that claim together.
+//!
+//! [`prepare`] builds every claim request up front, [`preflight`] verifies each
+//! account shortly before its first slot, and [`dispatch`] sends one request
+//! per verified account concurrently. A group may mix renames and profile
+//! creations; each account uses the method its preflight confirmed.
+
 use std::{future::Future, pin::pin};
 
 use anyhow::{Result, bail, ensure};
@@ -5,21 +12,65 @@ use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use uuid::Uuid;
 
-use crate::accounts::MAX_TOKEN_ENTRIES;
-use crate::minecraft::{ClaimOutcome, Minecraft, PreparedClaim, ReadRateLimit};
-use crate::schedule::MAX_GUARD_SLOTS;
+use crate::{
+    accounts::{CheckedAccount, MAX_TOKEN_ENTRIES},
+    api::{ClaimMethod, ClaimOutcome, Minecraft, PreparedClaim, ProfileState, ReadRateLimit},
+    timing::MAX_GUARD_SLOTS,
+};
 
-pub(crate) const READ_CONCURRENCY: usize = 4;
+/// Reads in flight at once during preflight and reconciliation.
+pub const READ_CONCURRENCY: usize = 4;
 
+/// An account authorized for a live run.
 pub struct LiveAccount {
-    pub id: Uuid,
     pub minecraft: Minecraft,
+    pub method: ClaimMethod,
+    /// Display label; never contains the token.
+    pub label: String,
+}
+
+impl LiveAccount {
+    pub fn rename(id: Uuid, minecraft: Minecraft) -> Self {
+        Self {
+            minecraft,
+            method: ClaimMethod::Rename(id),
+            label: id.to_string(),
+        }
+    }
+
+    pub fn create(label: impl Into<String>, minecraft: Minecraft) -> Self {
+        Self {
+            minecraft,
+            method: ClaimMethod::Create,
+            label: label.into(),
+        }
+    }
+
+    fn id(&self) -> Option<Uuid> {
+        match self.method {
+            ClaimMethod::Rename(id) => Some(id),
+            ClaimMethod::Create => None,
+        }
+    }
+}
+
+impl From<CheckedAccount> for LiveAccount {
+    fn from(account: CheckedAccount) -> Self {
+        let label = account.label();
+        let method = account.method();
+        Self {
+            minecraft: account.minecraft,
+            method,
+            label,
+        }
+    }
 }
 
 pub struct ArmedAccount<'a> {
     account: &'a LiveAccount,
     target: &'a str,
-    profile_name: Option<String>,
+    /// Set by preflight: the label to report results under.
+    verified: Option<String>,
     requests: std::vec::IntoIter<PreparedClaim<'a>>,
 }
 
@@ -29,11 +80,11 @@ pub struct BatchOutcome {
 }
 
 pub struct AccountOutcome {
-    pub id: Uuid,
-    pub name: String,
+    pub label: String,
     pub outcome: ClaimOutcome,
 }
 
+/// Builds `slots` claim requests per account.
 pub fn prepare<'a>(
     accounts: &'a [LiveAccount],
     name: &'a str,
@@ -41,7 +92,7 @@ pub fn prepare<'a>(
 ) -> Result<Vec<ArmedAccount<'a>>> {
     ensure!(
         (1..=MAX_TOKEN_ENTRIES).contains(&accounts.len()),
-        "Choose one to {MAX_TOKEN_ENTRIES} Java profiles."
+        "Choose one to {MAX_TOKEN_ENTRIES} accounts."
     );
     ensure!(
         (1..=MAX_GUARD_SLOTS).contains(&slots),
@@ -50,25 +101,28 @@ pub fn prepare<'a>(
 
     let mut armed = Vec::with_capacity(accounts.len());
     for (index, account) in accounts.iter().enumerate() {
-        ensure!(
-            accounts[..index].iter().all(|other| other.id != account.id),
-            "Profile {} appears more than once.",
-            account.id
-        );
+        if let Some(id) = account.id() {
+            ensure!(
+                accounts[..index].iter().all(|other| other.id() != Some(id)),
+                "Profile {id} appears more than once."
+            );
+        }
         let requests = (0..slots)
-            .map(|_| account.minecraft.prepare_claim(name, account.id))
+            .map(|_| account.minecraft.prepare_claim(name, account.method))
             .collect::<Result<Vec<_>>>()?
             .into_iter();
         armed.push(ArmedAccount {
             account,
             target: name,
-            profile_name: None,
+            verified: None,
             requests,
         });
     }
     Ok(armed)
 }
 
+/// Verifies each account still matches its method and can claim. In a group,
+/// an account that fails is skipped with a note; a single account fails the run.
 pub async fn preflight<'a>(
     accounts: Vec<ArmedAccount<'a>>,
     name: &str,
@@ -78,68 +132,104 @@ pub async fn preflight<'a>(
         "The target changed after preparing the requests."
     );
     let group = accounts.len() > 1;
-    let profiles = read_for_preflight(
+    let states = read_for_preflight(
         accounts
             .iter()
-            .map(|armed| armed.account.minecraft.profile()),
+            .map(|armed| armed.account.minecraft.profile_state()),
     )
     .await?;
+
     let mut matching = Vec::with_capacity(accounts.len());
     let mut skipped = Vec::new();
-    for (mut armed, profile) in accounts.into_iter().zip(profiles) {
-        let profile = match profile {
-            Ok(profile) => profile,
-            Err(error) if !group => return Err(error),
+    let mut skip = |armed: &ArmedAccount, reason: String| -> Result<()> {
+        if !group {
+            bail!("{reason}");
+        }
+        skipped.push(format!("Skipped {}. {reason}", armed.account.label));
+        Ok(())
+    };
+    for (mut armed, state) in accounts.into_iter().zip(states) {
+        let state = match state {
+            Ok(state) => state,
             Err(error) => {
-                skipped.push(format!("Skipped profile {}. {error:#}", armed.account.id));
+                skip(&armed, format!("{error:#}"))?;
                 continue;
             }
         };
-        let id = armed.account.id;
-        ensure!(
-            Uuid::parse_str(&profile.id)? == id,
-            "The token belongs to {} ({}). Expected profile {id}.",
-            profile.name,
-            profile.id
-        );
-        ensure!(
-            !profile.name.eq_ignore_ascii_case(name),
-            "This account already has the requested name."
-        );
-        armed.profile_name = Some(profile.name);
-        matching.push(armed);
+        match (armed.account.method, state) {
+            (ClaimMethod::Rename(id), ProfileState::Existing(profile)) => {
+                ensure!(
+                    profile.uuid()? == id,
+                    "The token belongs to {} ({}). Expected profile {id}.",
+                    profile.name,
+                    profile.id
+                );
+                ensure!(
+                    !profile.name.eq_ignore_ascii_case(name),
+                    "This account already has the requested name."
+                );
+                armed.verified = Some(format!("{} ({id})", profile.name));
+                matching.push(armed);
+            }
+            (ClaimMethod::Rename(_), ProfileState::NoProfile) => skip(
+                &armed,
+                "This account has no Java profile yet. Use profile creation instead.".into(),
+            )?,
+            (ClaimMethod::Create, ProfileState::NoProfile) => {
+                armed.verified = Some(armed.account.label.clone());
+                matching.push(armed);
+            }
+            (ClaimMethod::Create, ProfileState::Existing(profile)) => skip(
+                &armed,
+                format!(
+                    "This account already created its Java profile, {}.",
+                    profile.name
+                ),
+            )?,
+        }
     }
 
+    // Profile creation has no cooldown to check; renames do.
+    let renames: Vec<_> = matching
+        .iter()
+        .enumerate()
+        .filter(|(_, armed)| matches!(armed.account.method, ClaimMethod::Rename(_)))
+        .map(|(index, _)| index)
+        .collect();
     let eligibility = read_for_preflight(
-        matching
+        renames
             .iter()
-            .map(|armed| armed.account.minecraft.eligible()),
+            .map(|&index| matching[index].account.minecraft.eligible()),
     )
     .await?;
-    let mut ready = Vec::with_capacity(matching.len());
-    for (armed, eligible) in matching.into_iter().zip(eligibility) {
-        match eligible {
-            Ok(true) => ready.push(armed),
-            Ok(false) if !group => {
-                bail!("Minecraft reports that this profile cannot change its name yet.")
+    let mut blocked = vec![None; matching.len()];
+    for (index, eligible) in renames.into_iter().zip(eligibility) {
+        blocked[index] = match eligible {
+            Ok(true) => None,
+            Ok(false) => {
+                Some("Minecraft reports that this profile cannot change its name yet.".to_owned())
             }
-            Ok(false) => skipped.push(format!(
-                "Skipped profile {}. Minecraft reports that it cannot change its name yet.",
-                armed.account.id
-            )),
-            Err(error) if !group => return Err(error),
-            Err(error) => skipped.push(format!("Skipped profile {}. {error:#}", armed.account.id)),
+            Err(error) => Some(format!("{error:#}")),
+        };
+    }
+    let mut ready = Vec::with_capacity(matching.len());
+    for (armed, reason) in matching.into_iter().zip(blocked) {
+        match reason {
+            None => ready.push(armed),
+            Some(reason) if !group => bail!("{reason}"),
+            Some(reason) => skipped.push(format!("Skipped {}. {reason}", armed.account.label)),
         }
     }
     ensure!(
         !ready.is_empty(),
-        "No eligible Java profiles for this run. {}",
+        "No eligible accounts for this run. {}",
         skipped.join(" ")
     );
     Ok((ready, skipped))
 }
 
-async fn read_for_preflight<T>(
+/// Runs reads with bounded concurrency, stopping on the first rate limit.
+pub(crate) async fn read_for_preflight<T>(
     pending: impl IntoIterator<Item = impl Future<Output = Result<T>>>,
 ) -> Result<Vec<Result<T>>> {
     let mut results: Vec<_> = stream::iter(pending.into_iter().enumerate())
@@ -156,10 +246,12 @@ async fn read_for_preflight<T>(
     Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
+/// Sends one prepared claim per account, all at once. Uncertain results are
+/// reconciled by reading the profile back, unless the batch was rate limited.
 pub async fn dispatch(accounts: &mut [ArmedAccount<'_>], name: &str) -> BatchOutcome {
     if accounts.is_empty()
         || accounts.iter().any(|armed| {
-            armed.target != name || armed.profile_name.is_none() || armed.requests.len() == 0
+            armed.target != name || armed.verified.is_none() || armed.requests.len() == 0
         })
     {
         return BatchOutcome {
@@ -172,8 +264,7 @@ pub async fn dispatch(accounts: &mut [ArmedAccount<'_>], name: &str) -> BatchOut
         let request = armed.requests.next().expect("checked prepared requests");
         let outcome = armed.account.minecraft.claim(request).await;
         AccountOutcome {
-            id: armed.account.id,
-            name: armed.profile_name.clone().expect("checked preflight"),
+            label: armed.verified.clone().expect("checked preflight"),
             outcome,
         }
     }))
@@ -189,9 +280,11 @@ pub async fn dispatch(accounts: &mut [ArmedAccount<'_>], name: &str) -> BatchOut
             .filter(|(_, result)| matches!(result.outcome, ClaimOutcome::Uncertain(_)))
             .map(|(armed, result)| async move {
                 let profile = armed.account.minecraft.profile().await?;
-                if Uuid::parse_str(&profile.id).ok() == Some(result.id)
-                    && profile.name.eq_ignore_ascii_case(name)
-                {
+                let same_profile = match armed.account.method {
+                    ClaimMethod::Rename(id) => profile.uuid().ok() == Some(id),
+                    ClaimMethod::Create => true,
+                };
+                if same_profile && profile.name.eq_ignore_ascii_case(name) {
                     result.outcome = ClaimOutcome::Claimed;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -210,6 +303,8 @@ pub async fn dispatch(accounts: &mut [ArmedAccount<'_>], name: &str) -> BatchOut
     }
 }
 
+/// The most significant outcome of a batch: any claim wins, then uncertainty,
+/// then the longest rate limit, then rejection.
 fn aggregate(details: &[AccountOutcome]) -> ClaimOutcome {
     details
         .iter()
@@ -266,8 +361,7 @@ mod tests {
             outcomes
                 .into_iter()
                 .map(|outcome| AccountOutcome {
-                    id: IDS[0],
-                    name: NAMES[0].to_owned(),
+                    label: NAMES[0].to_owned(),
                     outcome,
                 })
                 .collect::<Vec<_>>()
@@ -344,8 +438,7 @@ mod tests {
 
         assert_eq!(batch.details.len(), IDS.len());
         for (index, detail) in batch.details.iter().enumerate() {
-            assert_eq!(detail.id, IDS[index]);
-            assert_eq!(detail.name, NAMES[index]);
+            assert_eq!(detail.label, format!("{} ({})", NAMES[index], IDS[index]));
         }
         assert_eq!(
             batch.details[0].outcome,
@@ -367,18 +460,28 @@ mod tests {
     async fn full_group_preflight_has_time_for_two_slow_read_phases() {
         use chrono::TimeDelta;
 
-        use crate::{HTTP_REQUEST_TIMEOUT, Timing, schedule::Clock, wait_for_preflight};
+        use crate::{
+            http::REQUEST_TIMEOUT,
+            report::{Session, Silent},
+            snipe::wait_for_preflight,
+            timing::{Clock, Timing},
+        };
 
         let clock = Clock::anchored(TimeDelta::zero());
         let slot = clock.now() + TimeDelta::minutes(3);
-        wait_for_preflight(slot, MAX_TOKEN_ENTRIES, Timing::Relative(clock), &mut None)
-            .await
-            .unwrap();
+        wait_for_preflight(
+            slot,
+            MAX_TOKEN_ENTRIES,
+            Timing::Relative(clock),
+            &Session::unlogged(&Silent),
+        )
+        .await
+        .unwrap();
         let started = clock.now();
 
         for _ in 0..2 {
             let replies = read_for_preflight((0..MAX_TOKEN_ENTRIES).map(|_| async {
-                tokio::time::sleep(HTTP_REQUEST_TIMEOUT).await;
+                tokio::time::sleep(REQUEST_TIMEOUT).await;
                 Ok(())
             }))
             .await
@@ -398,10 +501,11 @@ mod tests {
         use chrono::TimeDelta;
 
         use crate::{
-            Timing,
+            RunStatus,
             drops::DropWindow,
-            execute_live_plan,
-            schedule::{Clock, Plan},
+            report::{Session, Silent},
+            snipe::{ScheduledRun, execute_plan},
+            timing::{Clock, Plan, Timing},
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -456,24 +560,22 @@ mod tests {
                 matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock)
             );
         });
-        let status = execute_live_plan(
-            &accounts,
-            "TargetName",
-            &plan,
-            0,
-            Timing::Relative(clock),
-            &Cell::new(false),
-            &mut None,
-        )
-        .await;
+        let run = ScheduledRun {
+            accounts: accounts.into(),
+            name: "TargetName",
+            plan: &plan,
+            interval: Duration::ZERO,
+            timing: Timing::Relative(clock),
+        };
+        let status = execute_plan(&run, &Cell::new(false), &Session::unlogged(&Silent)).await;
         let _ = finished.send(());
         server.join().unwrap();
-        assert_eq!(status.unwrap(), 0);
+        assert_eq!(status.unwrap(), RunStatus::Success);
     }
 
     fn reply_duplicates(
         listener: &TcpListener,
-        clock: &crate::schedule::Clock,
+        clock: &crate::timing::Clock,
         slot: chrono::DateTime<chrono::Utc>,
     ) {
         let mut seen = [false; IDS.len()];
@@ -597,14 +699,16 @@ mod tests {
             .retry(reqwest::retry::never())
             .build()
             .unwrap();
-        std::array::from_fn(|index| LiveAccount {
-            id: IDS[index],
-            minecraft: Minecraft::with_test_origin(
-                client.clone(),
-                TOKENS[index].to_owned(),
-                origin.to_owned(),
+        std::array::from_fn(|index| {
+            LiveAccount::rename(
+                IDS[index],
+                Minecraft::with_test_origin(
+                    client.clone(),
+                    TOKENS[index].to_owned(),
+                    origin.to_owned(),
+                )
+                .unwrap(),
             )
-            .unwrap(),
         })
     }
 

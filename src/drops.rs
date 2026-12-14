@@ -1,3 +1,6 @@
+//! Drop-window sources: the 3NAME lookup for three-character names and the
+//! NameMC "Drop Window" timestamps a user pastes in.
+
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, FixedOffset, Local, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
 use scraper::{Html, Selector};

@@ -1,3 +1,6 @@
+//! Per-run log files. Each live run gets its own file, created with owner-only
+//! permissions on Unix. Logs never contain bearer tokens or proxy credentials.
+
 use std::{
     env,
     fmt::Display,

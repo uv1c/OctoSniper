@@ -1,0 +1,5 @@
+# Keep LF in the repository on every platform so Windows checkouts do not
+# rewrite every file. PowerShell scripts may use CRLF in the working tree.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary

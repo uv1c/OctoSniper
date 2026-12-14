@@ -1,10 +1,29 @@
 [package]
 name = "octosniper"
-version = "1.0.0-rc.1"
+version = "1.1.0"
 edition = "2024"
-description = "Schedule Minecraft Java username changes with an offline preview"
+rust-version = "1.88"
+description = "Schedule Minecraft Java username claims with precise timing, from a terminal or a Qt GUI"
 license = "MIT"
 repository = "https://github.com/zwroe/OctoSniper"
+default-run = "octosniper"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "octosniper"
+path = "src/main.rs"
+
+[[bin]]
+name = "octosniper-gui"
+path = "src/bin/octosniper-gui/main.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+# Builds the Qt/QML desktop front end. Needs Qt 5.15 with `qmake` on PATH.
+gui = ["dep:qmetaobject", "dep:cstr"]
 
 [dependencies]
 anstream = "1"
@@ -14,14 +33,24 @@ clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 httpdate = "1"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+# rustls removes the OpenSSL dependency on Linux; http2 lets a whole account
+# group share one warm connection at dispatch time.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
 rpassword = "7"
 scraper = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 uuid = "1"
 zeroize = "1"
 
+qmetaobject = { version = "0.2", optional = true }
+cstr = { version = "0.2", optional = true }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

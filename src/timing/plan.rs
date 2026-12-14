@@ -1,71 +1,40 @@
+//! Attempt plans: which instants to send a claim at.
+//!
+//! A [`Plan`] is a list of slots split into batches. Each batch gets its own
+//! account preflight, so a plan that guards two far-apart NameMC bounds checks
+//! the accounts again before the second burst.
+
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::{drops::DropWindow, minecraft::ClaimOutcome};
+use crate::drops::DropWindow;
 
-const SLOT_GRACE: TimeDelta = TimeDelta::seconds(1);
-const MAX_RANGE: TimeDelta = TimeDelta::seconds(30);
+/// How late a slot may still be dispatched.
+pub const SLOT_GRACE: TimeDelta = TimeDelta::seconds(1);
+/// Widest `--at`/`--until` range that is spread over evenly spaced slots.
+pub const MAX_RANGE: TimeDelta = TimeDelta::seconds(30);
+/// Smallest spacing between two claim requests from the same run.
+pub const MIN_INTERVAL: Duration = Duration::from_secs(10);
 pub const NAMEMC_MIN_SPACING: TimeDelta = TimeDelta::seconds(10);
-/// Keep retrying this long around each NameMC bound so a drop between bounds is not missed.
+/// Keep retrying this long around each drop-window bound so a drop between the
+/// bounds is not missed.
 pub const NAMEMC_GUARD: TimeDelta = TimeDelta::seconds(180);
 /// Maximum slots in one guard burst. Two merged 180-second guards span at most
 /// 12 minutes, which is 73 slots at the default 10-second interval.
 pub const MAX_GUARD_SLOTS: usize = 80;
-const WALL_CLOCK_POLL: Duration = Duration::from_secs(30);
-const WAKE_TOLERANCE: Duration = Duration::from_secs(2);
-const PRECISE_WAIT: Duration = Duration::from_millis(25);
-const SPIN_TAIL: Duration = Duration::from_micros(400);
+/// Largest send-ahead offset accepted for `--lead`.
+pub const MAX_LEAD: Duration = Duration::from_millis(1000);
 
-#[derive(Clone, Copy, Default)]
-pub struct Clock {
-    anchor: Option<(DateTime<Utc>, Instant)>,
-}
-
-impl Clock {
-    pub fn anchored(offset: TimeDelta) -> Self {
-        Self::from_reference(Utc::now() + offset, std::time::Instant::now())
-    }
-
-    pub fn from_reference(reference: DateTime<Utc>, observed: std::time::Instant) -> Self {
-        Self {
-            anchor: Some((reference, Instant::from_std(observed))),
-        }
-    }
-
-    pub fn now(self) -> DateTime<Utc> {
-        self.at(Instant::now())
-    }
-
-    fn at(self, now: Instant) -> DateTime<Utc> {
-        match self.anchor {
-            Some((utc, tick)) => {
-                utc + TimeDelta::from_std(now.saturating_duration_since(tick))
-                    .expect("elapsed time fits in TimeDelta")
-            }
-            None => Utc::now(),
-        }
-    }
-
-    fn deadline(self, slot: DateTime<Utc>) -> Option<Instant> {
-        let (reference, tick) = self.anchor?;
-        let offset = slot - reference;
-        if let Ok(after) = offset.to_std() {
-            tick.checked_add(after)
-        } else {
-            tick.checked_sub((-offset).to_std().ok()?)
-        }
-    }
-}
-
+#[derive(Clone, Debug)]
 pub struct Plan {
     pub slots: Vec<DateTime<Utc>>,
     batch_ends: Vec<usize>,
 }
 
 impl Plan {
+    /// One attempt at an exact time.
     pub fn at(time: DateTime<Utc>) -> Self {
         Self::with_single_batch(vec![time])
     }
@@ -88,6 +57,9 @@ impl Plan {
         Self { slots, batch_ends }
     }
 
+    /// A manual plan. With `bounded`, up to `budget` slots are spread across a
+    /// window of at most 30 seconds; otherwise `budget` slots start at the
+    /// window start, `interval` seconds apart.
     pub fn new(window: &DropWindow, bounded: bool, budget: u8, interval: u8) -> Result<Self> {
         ensure!(budget > 0, "Choose at least one attempt slot.");
         let spacing = TimeDelta::seconds(i64::from(interval));
@@ -98,7 +70,7 @@ impl Plan {
                 "The window is wider than 30 seconds. Pick a time with --at."
             );
             let width_ms = width.num_milliseconds();
-            let count = i64::from(budget).min(1 + width_ms / spacing.num_milliseconds());
+            let count = i64::from(budget).min(1 + width_ms / spacing.num_milliseconds().max(1));
             if count == 1 {
                 vec![window.end]
             } else {
@@ -115,9 +87,7 @@ impl Plan {
                     window
                         .start
                         .checked_add_signed(spacing * i32::from(index))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("An attempt time is outside the supported date range.")
-                        })
+                        .ok_or_else(out_of_range)
                 })
                 .collect::<Result<_>>()?
         };
@@ -128,7 +98,7 @@ impl Plan {
         Self::from_namemc_guarded(window, now, NAMEMC_MIN_SPACING, NAMEMC_GUARD)
     }
 
-    /// Build a NameMC plan that keeps trying around both predicted bounds.
+    /// Build a drop-window plan that keeps trying around both predicted bounds.
     ///
     /// A drop may happen anywhere between the earliest and latest bounds. Waiting
     /// for the latest bound leaves a long gap in which another user can take the
@@ -141,19 +111,14 @@ impl Plan {
         interval: TimeDelta,
         guard: TimeDelta,
     ) -> Result<Self> {
-        ensure!(
-            window.end > now,
-            "The NameMC drop window has already ended."
-        );
+        ensure!(window.end > now, "The drop window has already ended.");
         ensure!(
             interval > TimeDelta::zero(),
             "The retry interval must be positive."
         );
         let guard = guard.max(TimeDelta::zero());
         let shift = |time: DateTime<Utc>, delta: TimeDelta| {
-            time.checked_add_signed(delta).ok_or_else(|| {
-                anyhow::anyhow!("An attempt time is outside the supported date range.")
-            })
+            time.checked_add_signed(delta).ok_or_else(out_of_range)
         };
         let first_start = shift(window.start, -guard)?;
         let first_end = shift(window.start, guard)?;
@@ -183,11 +148,26 @@ impl Plan {
             merged.push((start, end));
         }
 
-        let mut batches = Vec::with_capacity(merged.len());
-        for (start, end) in merged {
-            batches.push(retry_burst(start, end, interval)?);
-        }
+        let batches = merged
+            .into_iter()
+            .map(|(start, end)| retry_burst(start, end, interval))
+            .collect::<Result<_>>()?;
         Ok(Self::with_batches(batches))
+    }
+
+    /// Moves every slot `lead` earlier, so requests that take about `lead` to
+    /// reach Minecraft arrive at the planned instant.
+    pub fn lead_by(mut self, lead: Duration) -> Result<Self> {
+        ensure!(
+            lead <= MAX_LEAD,
+            "The lead may be at most {} ms.",
+            MAX_LEAD.as_millis()
+        );
+        let lead = TimeDelta::from_std(lead).expect("lead is at most one second");
+        for slot in &mut self.slots {
+            *slot = slot.checked_sub_signed(lead).ok_or_else(out_of_range)?;
+        }
+        Ok(self)
     }
 
     pub fn preflight_batches(&self) -> impl Iterator<Item = &[DateTime<Utc>]> {
@@ -199,9 +179,17 @@ impl Plan {
         })
     }
 
+    pub fn first(&self) -> DateTime<Utc> {
+        self.slots[0]
+    }
+
     pub fn can_start(&self, now: DateTime<Utc>) -> bool {
         slot_is_open(*self.slots.last().expect("plan has at least one slot"), now)
     }
+}
+
+fn out_of_range() -> anyhow::Error {
+    anyhow!("An attempt time is outside the supported date range.")
 }
 
 fn retry_burst(
@@ -216,15 +204,9 @@ fn retry_burst(
     let mut slots = vec![first];
     let mut next = first;
     while next < last && slots.len() < MAX_GUARD_SLOTS {
-        next = next.checked_add_signed(interval).ok_or_else(|| {
-            anyhow::anyhow!("An attempt time is outside the supported date range.")
-        })?;
+        next = next.checked_add_signed(interval).ok_or_else(out_of_range)?;
         if next >= last {
-            if next > last {
-                slots.push(last);
-            } else {
-                slots.push(next);
-            }
+            slots.push(last);
             break;
         }
         slots.push(next);
@@ -236,155 +218,9 @@ fn retry_burst(
     Ok(slots)
 }
 
+/// Whether a slot can still be dispatched at `now`.
 pub fn slot_is_open(slot: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - slot <= SLOT_GRACE
-}
-
-pub struct Attempt {
-    pub slot: DateTime<Utc>,
-    pub sent: DateTime<Utc>,
-    pub elapsed: Duration,
-    pub outcome: ClaimOutcome,
-}
-
-pub async fn execute(
-    slots: &[DateTime<Utc>],
-    mut wait_slot: impl AsyncFnMut(DateTime<Utc>) -> Option<DateTime<Utc>>,
-    mut claim: impl AsyncFnMut() -> ClaimOutcome,
-) -> Vec<Attempt> {
-    let mut attempts = Vec::with_capacity(slots.len());
-    for &slot in slots {
-        let Some(sent) = wait_slot(slot).await else {
-            continue;
-        };
-        let started = Instant::now();
-        let outcome = claim().await;
-        let may_continue = matches!(outcome, ClaimOutcome::Unavailable);
-        attempts.push(Attempt {
-            slot,
-            sent,
-            elapsed: started.elapsed(),
-            outcome,
-        });
-        if !may_continue {
-            break;
-        }
-    }
-    attempts
-}
-
-pub async fn countdown_until(
-    clock: Clock,
-    target: DateTime<Utc>,
-    until: DateTime<Utc>,
-    mut clock_is_valid: impl FnMut() -> bool,
-) -> bool {
-    let mut next_update = Instant::now();
-    loop {
-        if !clock_is_valid() {
-            return false;
-        }
-        let now = clock.now();
-        let Ok(wait) = (until - now).to_std() else {
-            return true;
-        };
-        if wait.is_zero() {
-            return true;
-        }
-        let tick = Instant::now();
-        if tick >= next_update {
-            let remaining = (target - now).to_std().unwrap_or_default();
-            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-            let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-            println!("Next attempt in {hours:02}:{minutes:02}:{seconds:02}");
-            next_update = tick + countdown_interval(remaining);
-        }
-        let wake = tick + wait.min(next_update - tick).min(WALL_CLOCK_POLL);
-        sleep_until(wake).await;
-        if wake.elapsed() > WAKE_TOLERANCE {
-            return false;
-        }
-    }
-}
-
-fn countdown_interval(remaining: Duration) -> Duration {
-    let hour = Duration::from_secs(3600);
-    let minute = Duration::from_secs(60);
-    if remaining > hour {
-        (remaining - hour)
-            .min(Duration::from_secs(300))
-            .max(Duration::from_secs(1))
-    } else if remaining > minute {
-        (remaining - minute).min(minute).max(Duration::from_secs(1))
-    } else {
-        Duration::from_secs(1)
-    }
-}
-
-pub struct LiveSlots {
-    clock: Clock,
-    min_spacing: Duration,
-    next_send: Option<Instant>,
-}
-
-impl LiveSlots {
-    pub fn new(min_spacing: Duration, clock: Clock) -> Self {
-        Self {
-            clock,
-            min_spacing,
-            next_send: None,
-        }
-    }
-
-    pub fn use_clock(&mut self, clock: Clock) {
-        self.clock = clock;
-    }
-
-    pub async fn wait(&mut self, slot: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let deadline = self.clock.deadline(slot);
-        loop {
-            let tick = Instant::now();
-            let now = self.clock.at(tick);
-            let spacing = self
-                .next_send
-                .map(|next_send| next_send.saturating_duration_since(tick))
-                .unwrap_or_default();
-            let delay = dispatch_delay(slot - now, spacing)?;
-            if delay.is_zero() {
-                self.next_send = Some(tick + self.min_spacing);
-                return Some(now);
-            }
-            if delay > PRECISE_WAIT {
-                sleep((delay - PRECISE_WAIT).min(WALL_CLOCK_POLL)).await;
-            } else {
-                let deadline = deadline.map_or(tick + delay, |slot| slot.max(tick + spacing));
-                // The final wait stays off the async thread so Ctrl+C can cancel a live run.
-                tokio::task::spawn_blocking(move || finish_at(deadline))
-                    .await
-                    .ok()?;
-            }
-        }
-    }
-}
-
-fn dispatch_delay(wall_delay: TimeDelta, spacing: Duration) -> Option<Duration> {
-    let until_grace_ends = (SLOT_GRACE + wall_delay).to_std().ok()?;
-    if spacing > until_grace_ends {
-        return None;
-    }
-    Some(wall_delay.to_std().unwrap_or_default().max(spacing))
-}
-
-fn finish_at(deadline: Instant) {
-    let sleep_for = deadline
-        .saturating_duration_since(Instant::now())
-        .saturating_sub(SPIN_TAIL);
-    if !sleep_for.is_zero() {
-        std::thread::sleep(sleep_for);
-    }
-    while Instant::now() < deadline {
-        std::hint::spin_loop();
-    }
 }
 
 #[cfg(test)]
@@ -393,57 +229,6 @@ mod tests {
 
     fn start() -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()
-    }
-
-    #[test]
-    fn countdown_updates_more_often_as_the_attempt_approaches() {
-        assert_eq!(
-            countdown_interval(Duration::from_secs(4000)),
-            Duration::from_secs(300)
-        );
-        assert_eq!(
-            countdown_interval(Duration::from_secs(3630)),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            countdown_interval(Duration::from_secs(63)),
-            Duration::from_secs(3)
-        );
-        assert_eq!(
-            countdown_interval(Duration::from_secs(30)),
-            Duration::from_secs(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_corrected_clock_is_used_for_dispatch() {
-        let clock = Clock::anchored(TimeDelta::seconds(5));
-        let slot = clock.now();
-        let mut dispatch = LiveSlots::new(Duration::ZERO, clock);
-        let stamp = dispatch.wait(slot).await.unwrap();
-        assert!(stamp >= slot);
-        assert!(stamp > Utc::now() + TimeDelta::seconds(3));
-    }
-
-    #[test]
-    fn a_dispatch_must_satisfy_the_wall_time_spacing_and_grace() {
-        assert_eq!(
-            dispatch_delay(TimeDelta::milliseconds(15), Duration::from_millis(10)),
-            Some(Duration::from_millis(15))
-        );
-        assert_eq!(
-            dispatch_delay(TimeDelta::milliseconds(-15), Duration::from_millis(10)),
-            Some(Duration::from_millis(10))
-        );
-        assert_eq!(
-            dispatch_delay(-SLOT_GRACE, Duration::ZERO),
-            Some(Duration::ZERO)
-        );
-        assert_eq!(dispatch_delay(-SLOT_GRACE, Duration::from_micros(1)), None);
-        assert_eq!(
-            dispatch_delay(-SLOT_GRACE - TimeDelta::milliseconds(1), Duration::ZERO),
-            None
-        );
     }
 
     #[test]
@@ -600,35 +385,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn skips_missed_slots_and_stops_at_rate_limit() {
-        let window = DropWindow::manual(start(), None).unwrap();
-        let plan = Plan::new(&window, false, 3, 10).unwrap();
-        let attempts = execute(
-            &plan.slots,
-            async |slot| (slot != start()).then_some(slot),
-            async || ClaimOutcome::RateLimited(Some(Duration::from_secs(30))),
-        )
-        .await;
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].slot, plan.slots[1]);
-    }
-
-    #[tokio::test]
-    async fn retries_unavailable_but_stops_at_uncertain_result() {
-        let window = DropWindow::manual(start(), None).unwrap();
-        let plan = Plan::new(&window, false, 3, 10).unwrap();
-        let mut replies = [
-            ClaimOutcome::Unavailable,
-            ClaimOutcome::Uncertain("lost response".into()),
-        ]
-        .into_iter();
-        let attempts = execute(
-            &plan.slots,
-            async |slot| Some(slot),
-            async || replies.next().expect("no third request"),
-        )
-        .await;
-        assert_eq!(attempts.len(), 2);
+    #[test]
+    fn lead_moves_every_slot_earlier_and_is_bounded() {
+        let plan = Plan::new(&DropWindow::manual(start(), None).unwrap(), false, 2, 10)
+            .unwrap()
+            .lead_by(Duration::from_millis(40))
+            .unwrap();
+        assert_eq!(
+            plan.slots,
+            [
+                start() - TimeDelta::milliseconds(40),
+                start() + TimeDelta::milliseconds(9_960)
+            ]
+        );
+        assert!(
+            Plan::at(start())
+                .lead_by(MAX_LEAD + Duration::from_millis(1))
+                .is_err()
+        );
     }
 }

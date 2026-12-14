@@ -1,3 +1,9 @@
+//! Token lists: parsing, de-duplication and account validation.
+//!
+//! A token list holds one Minecraft Services bearer token per line (an optional
+//! `Bearer ` prefix, blank lines and `#` comments are ignored). Each token is
+//! checked in batches of four with a stop on the first HTTP 429.
+
 use std::collections::{HashMap, hash_map::Entry};
 use std::fs::File;
 use std::future::Future;
@@ -10,11 +16,15 @@ use reqwest::Client;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::minecraft::{Minecraft, Profile, ReadRateLimit, bearer_value};
+use crate::{
+    api::{
+        ClaimMethod, MAX_TOKEN_BYTES, Minecraft, Profile, ProfileState, ReadRateLimit, bearer_value,
+    },
+    report::Reporter,
+};
 
 const MAX_FILE_BYTES: u64 = 128 * 1024;
 pub const MAX_TOKEN_ENTRIES: usize = 64;
-const MAX_TOKEN_BYTES: usize = 8192;
 const BATCH_SIZE: usize = 4;
 
 pub struct BatchCheck {
@@ -24,6 +34,8 @@ pub struct BatchCheck {
 }
 
 impl BatchCheck {
+    /// Accounts that can claim `target` now: eligible renames that do not
+    /// already hold it, and accounts that can still create their profile.
     pub fn into_eligible_accounts(self, target: &str) -> Result<Vec<CheckedAccount>> {
         if let Some(rate_limit) = self.rate_limit {
             return Err(rate_limit.into());
@@ -31,13 +43,11 @@ impl BatchCheck {
         let accounts: Vec<_> = self
             .accounts
             .into_iter()
-            .filter(|account| {
-                account.eligible && !account.profile.name.eq_ignore_ascii_case(target)
-            })
+            .filter(|account| account.eligible && !account.holds(target))
             .collect();
         ensure!(
             !accounts.is_empty(),
-            "The token list has no eligible Java profiles for this name change."
+            "The token list has no eligible accounts for this name."
         );
         Ok(accounts)
     }
@@ -45,9 +55,31 @@ impl BatchCheck {
 
 pub struct CheckedAccount {
     pub minecraft: Minecraft,
-    pub profile: Profile,
-    pub id: Uuid,
+    /// `None` for an account that has not created its Java profile yet.
+    pub profile: Option<Profile>,
+    pub id: Option<Uuid>,
     pub eligible: bool,
+    pub line: usize,
+}
+
+impl CheckedAccount {
+    pub fn method(&self) -> ClaimMethod {
+        self.id.map_or(ClaimMethod::Create, ClaimMethod::Rename)
+    }
+
+    /// A display name that never includes the token.
+    pub fn label(&self) -> String {
+        match (&self.profile, self.id) {
+            (Some(profile), Some(id)) => format!("{} ({id})", profile.name),
+            _ => format!("token line {} (no Java profile yet)", self.line),
+        }
+    }
+
+    fn holds(&self, target: &str) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|profile| profile.name.eq_ignore_ascii_case(target))
+    }
 }
 
 struct Row<'a> {
@@ -63,7 +95,23 @@ enum Outcome {
     Failed(Error),
 }
 
-pub async fn check_file(path: &Path, client: Client) -> Result<BatchCheck> {
+pub async fn check_file(
+    path: &Path,
+    client: Client,
+    reporter: &dyn Reporter,
+) -> Result<BatchCheck> {
+    let contents = read_list(path)?;
+    let rows = parse_rows(&contents)?;
+    reporter.info(&format!("Checking {} token entries.", rows.len()));
+    Ok(check_rows(
+        rows,
+        |bearer| Minecraft::new(client.clone(), bearer.to_owned()),
+        reporter,
+    )
+    .await)
+}
+
+fn read_list(path: &Path) -> Result<Zeroizing<String>> {
     let metadata = path
         .metadata()
         .with_context(|| format!("Could not open the token list at {}", path.display()))?;
@@ -72,7 +120,6 @@ pub async fn check_file(path: &Path, client: Client) -> Result<BatchCheck> {
         metadata.len() <= MAX_FILE_BYTES,
         "The token list may be at most 128 KiB."
     );
-
     let mut contents = Zeroizing::new(String::new());
     File::open(path)
         .context("Could not open the token list.")?
@@ -83,12 +130,7 @@ pub async fn check_file(path: &Path, client: Client) -> Result<BatchCheck> {
         contents.len() as u64 <= MAX_FILE_BYTES,
         "The token list may be at most 128 KiB."
     );
-    let rows = parse_rows(&contents)?;
-    println!("Checking {} token entries.", rows.len());
-    Ok(check_rows(rows, |bearer| {
-        Minecraft::new(client.clone(), bearer.to_owned())
-    })
-    .await)
+    Ok(contents)
 }
 
 fn parse_rows(contents: &str) -> Result<Vec<Row<'_>>> {
@@ -104,8 +146,7 @@ fn parse_rows(contents: &str) -> Result<Vec<Row<'_>>> {
             rows.len() < MAX_TOKEN_ENTRIES,
             "The token list may contain at most {MAX_TOKEN_ENTRIES} entries."
         );
-        let bearer = bearer_value(entry);
-        let outcome = match seen.entry(bearer) {
+        let outcome = match seen.entry(bearer_value(entry)) {
             Entry::Occupied(first) => Some(Outcome::DuplicateToken(*first.get())),
             Entry::Vacant(first) => {
                 first.insert(line);
@@ -125,6 +166,7 @@ fn parse_rows(contents: &str) -> Result<Vec<Row<'_>>> {
 async fn check_rows(
     mut rows: Vec<Row<'_>>,
     minecraft_for: impl Fn(&str) -> Result<Minecraft>,
+    reporter: &dyn Reporter,
 ) -> BatchCheck {
     let mut profiles_seen = HashMap::new();
     let mut candidates = rows.iter_mut().filter(|row| row.outcome.is_none());
@@ -145,10 +187,8 @@ async fn check_rows(
                             "The bearer token is too long."
                         );
                         let minecraft = minecraft_for(token)?;
-                        let profile = minecraft.profile().await?;
-                        let id = Uuid::parse_str(&profile.id)
-                            .context("Minecraft returned an invalid profile UUID.")?;
-                        Ok((minecraft, profile, id))
+                        let state = minecraft.profile_state().await?;
+                        Ok((minecraft, state))
                     }
                     .await;
                     (index, result)
@@ -156,22 +196,33 @@ async fn check_rows(
             }))
             .await;
         profiles.sort_unstable_by_key(|(index, _)| *index);
-        let mut unique = Vec::new();
+
+        let mut renames = Vec::new();
         for (index, result) in profiles {
             let row = &mut batch[index];
             match result {
-                Ok((minecraft, profile, id)) if rate_limit.is_none() => {
-                    match profiles_seen.entry(id) {
+                Ok(_) if rate_limit.is_some() => {}
+                Ok((minecraft, ProfileState::NoProfile)) => {
+                    row.outcome = Some(Outcome::Checked(CheckedAccount {
+                        minecraft,
+                        profile: None,
+                        id: None,
+                        eligible: true,
+                        line: row.line,
+                    }));
+                }
+                Ok((minecraft, ProfileState::Existing(profile))) => match profile.uuid() {
+                    Err(error) => row.outcome = Some(Outcome::Failed(error)),
+                    Ok(id) => match profiles_seen.entry(id) {
                         Entry::Occupied(first) => {
                             row.outcome = Some(Outcome::DuplicateProfile(*first.get()));
                         }
                         Entry::Vacant(first) => {
                             first.insert(row.line);
-                            unique.push((index, minecraft, profile, id));
+                            renames.push((index, minecraft, profile, id));
                         }
-                    }
-                }
-                Ok(_) => {}
+                    },
+                },
                 Err(error) => row.outcome = Some(Outcome::Failed(error)),
             }
         }
@@ -179,18 +230,21 @@ async fn check_rows(
             break rate_limit;
         }
 
-        let (eligibility, rate_limit) = until_limited(unique.into_iter().map(
-            |(index, minecraft, profile, id)| async move {
-                let result = minecraft.eligible().await.map(|eligible| CheckedAccount {
-                    minecraft,
-                    profile,
-                    id,
-                    eligible,
-                });
-                (index, result)
-            },
-        ))
-        .await;
+        let (eligibility, rate_limit) =
+            until_limited(renames.into_iter().map(|(index, minecraft, profile, id)| {
+                let line = batch[index].line;
+                async move {
+                    let result = minecraft.eligible().await.map(|eligible| CheckedAccount {
+                        minecraft,
+                        profile: Some(profile),
+                        id: Some(id),
+                        eligible,
+                        line,
+                    });
+                    (index, result)
+                }
+            }))
+            .await;
         for (index, result) in eligibility {
             batch[index].outcome = Some(match result {
                 Ok(account) => Outcome::Checked(account),
@@ -202,7 +256,7 @@ async fn check_rows(
         }
     };
 
-    report(rows, rate_limit)
+    report(rows, rate_limit, reporter)
 }
 
 async fn until_limited<T>(
@@ -224,7 +278,11 @@ async fn until_limited<T>(
     (results, None)
 }
 
-fn report(rows: Vec<Row<'_>>, rate_limit: Option<ReadRateLimit>) -> BatchCheck {
+fn report(
+    rows: Vec<Row<'_>>,
+    rate_limit: Option<ReadRateLimit>,
+    reporter: &dyn Reporter,
+) -> BatchCheck {
     let mut accounts = Vec::new();
     let mut failures = 0;
     let mut duplicates = 0;
@@ -233,41 +291,50 @@ fn report(rows: Vec<Row<'_>>, rate_limit: Option<ReadRateLimit>) -> BatchCheck {
         let line = row.line;
         match row.outcome {
             Some(Outcome::Checked(account)) => {
-                let status = if account.eligible {
-                    "eligible"
-                } else {
-                    "rename unavailable"
-                };
-                println!(
-                    "Line {line}  {} ({})  {status}",
-                    account.profile.name, account.id
-                );
+                match (&account.profile, account.id) {
+                    (Some(profile), Some(id)) if account.eligible => {
+                        reporter
+                            .success(&format!("Line {line}  {} ({id})  eligible", profile.name));
+                    }
+                    (Some(profile), Some(id)) => reporter.warn(&format!(
+                        "Line {line}  {} ({id})  rename unavailable",
+                        profile.name
+                    )),
+                    _ => reporter.success(&format!(
+                        "Line {line}  no Java profile yet  can claim by profile creation"
+                    )),
+                }
                 accounts.push(account);
             }
             Some(Outcome::DuplicateToken(first)) => {
-                println!("Line {line}  duplicate token from line {first}");
+                reporter.warn(&format!("Line {line}  duplicate token from line {first}"));
                 duplicates += 1;
             }
             Some(Outcome::DuplicateProfile(first)) => {
-                println!("Line {line}  duplicate Java profile from line {first}");
+                reporter.warn(&format!(
+                    "Line {line}  duplicate Java profile from line {first}"
+                ));
                 duplicates += 1;
             }
             Some(Outcome::Failed(error)) => {
-                println!("Line {line}  {error}");
+                reporter.error(&format!("Line {line}  {error}"));
                 failures += 1;
             }
             None => {
-                println!("Line {line}  skipped after rate limit");
+                reporter.warn(&format!("Line {line}  skipped after rate limit"));
                 skipped += 1;
             }
         }
     }
 
     let eligible = accounts.iter().filter(|account| account.eligible).count();
-    println!(
+    reporter.info(&format!(
         "{} checked, {eligible} eligible, {failures} failed, {duplicates} duplicates, {skipped} skipped.",
         accounts.len()
-    );
+    ));
+    if let Some(rate_limit) = rate_limit {
+        reporter.error(&rate_limit.to_string());
+    }
     BatchCheck {
         accounts,
         failures,
@@ -284,6 +351,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::report::Silent;
 
     const FIRST: &str = r#"{"id":"853c80ef3c3749fdaa49938b674adae6","name":"First"}"#;
     const SAME: &str = r#"{"id":"853C80EF-3C37-49FD-AA49-938B674ADAE6","name":"First"}"#;
@@ -393,9 +461,11 @@ mod tests {
         let rows =
             parse_rows("# fake tokens\nalpha\nBearer alpha\nalternate\nother\nbroken token\n")
                 .unwrap();
-        let result = check_rows(rows, |bearer| {
-            Minecraft::with_test_origin(client.clone(), bearer.to_owned(), origin.clone())
-        })
+        let result = check_rows(
+            rows,
+            |bearer| Minecraft::with_test_origin(client.clone(), bearer.to_owned(), origin.clone()),
+            &Silent,
+        )
         .await;
         assert!(result.rate_limit.is_none());
         assert_eq!(result.failures, 1);
@@ -403,14 +473,17 @@ mod tests {
             result
                 .accounts
                 .iter()
-                .map(|account| (account.profile.name.as_str(), account.eligible))
+                .map(|account| (
+                    account.profile.as_ref().unwrap().name.as_str(),
+                    account.eligible
+                ))
                 .collect::<Vec<_>>(),
             [("First", true), ("Other", false)]
         );
         assert_eq!(server.join().unwrap().len(), 5);
         let eligible = result.into_eligible_accounts("TargetName").unwrap();
         assert_eq!(eligible.len(), 1);
-        assert_eq!(eligible[0].profile.name, "First");
+        assert_eq!(eligible[0].profile.as_ref().unwrap().name, "First");
     }
 
     #[tokio::test]
@@ -422,10 +495,14 @@ mod tests {
         let client = test_client();
         let created = Cell::new(0);
         let rows = parse_rows("alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\n").unwrap();
-        let result = check_rows(rows, |bearer| {
-            created.set(created.get() + 1);
-            Minecraft::with_test_origin(client.clone(), bearer.to_owned(), origin.clone())
-        })
+        let result = check_rows(
+            rows,
+            |bearer| {
+                created.set(created.get() + 1);
+                Minecraft::with_test_origin(client.clone(), bearer.to_owned(), origin.clone())
+            },
+            &Silent,
+        )
         .await;
         assert!(result.failures >= 1);
         assert!(result.accounts.is_empty());
@@ -438,8 +515,45 @@ mod tests {
         assert!(error.is::<ReadRateLimit>());
         assert!(error.to_string().contains("Retry-After is 20 seconds"));
         assert_eq!(
-            crate::cli_exit_code(Err(error.context("Live validation stopped"))),
-            3
+            crate::error_status(&error.context("Live validation stopped")),
+            crate::RunStatus::RateLimited
         );
+    }
+
+    #[tokio::test]
+    async fn accounts_without_a_profile_can_claim_by_creation() {
+        let (origin, server) = localhost(3, |request| {
+            if request.contains("\r\nauthorization: bearer fresh\r\n") {
+                assert!(request.starts_with("get /minecraft/profile http/1.1\r\n"));
+                ("404 Not Found", "", "")
+            } else if request.starts_with("get /minecraft/profile http/1.1\r\n") {
+                ("200 OK", "", FIRST)
+            } else {
+                ("200 OK", "", r#"{"nameChangeAllowed":true}"#)
+            }
+        });
+        let client = test_client();
+        let rows = parse_rows("fresh\nalpha\n").unwrap();
+        let result = check_rows(
+            rows,
+            |bearer| Minecraft::with_test_origin(client.clone(), bearer.to_owned(), origin.clone()),
+            &Silent,
+        )
+        .await;
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(result.failures, 0);
+        let fresh = result
+            .accounts
+            .iter()
+            .find(|account| account.profile.is_none())
+            .expect("the 404 account is kept");
+        assert!(fresh.eligible);
+        assert_eq!(fresh.method(), ClaimMethod::Create);
+        assert!(fresh.label().contains("no Java profile"));
+        // The renaming account that already holds the target is filtered out,
+        // the profile-creation account is kept.
+        let eligible = result.into_eligible_accounts("First").unwrap();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].method(), ClaimMethod::Create);
     }
 }

@@ -176,7 +176,7 @@ fn labels_a_simulated_rename_as_simulated() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("[simulated] Name changed.")
+            .contains("[simulated] Name claimed.")
     );
 }
 

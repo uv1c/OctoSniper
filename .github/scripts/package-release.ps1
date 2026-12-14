@@ -68,7 +68,7 @@ try {
             throw 'The extracted executable reported a different version.'
         }
         $result = & $packagedBinary simulate
-        if (($result -join ' ') -notmatch '\[simulated\] Name changed\.') {
+        if (($result -join ' ') -notmatch '\[simulated\] Name claimed\.') {
             throw 'The extracted executable did not pass the offline simulation.'
         }
     } finally {

@@ -1,3 +1,10 @@
+//! UTC from public NTP servers.
+//!
+//! Queries three independent SNTP servers in parallel and accepts a
+//! correction only when at least two agree within 50 ms. Recent low-latency
+//! samples are kept per source and preferred when they still agree, and all
+//! history is dropped if the local clock steps.
+
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fmt::{self, Display};

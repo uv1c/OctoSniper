@@ -1,3 +1,9 @@
+//! Proxy list health checks.
+//!
+//! Proxies are only tested here: each one must open an HTTPS tunnel to
+//! Minecraft Services and get the expected HTTP 401 for an unauthenticated
+//! read. Live claims always connect directly.
+
 use std::fs::{File, OpenOptions, remove_file};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -11,12 +17,18 @@ use http::Uri;
 use reqwest::{Proxy, StatusCode, Url};
 use zeroize::Zeroizing;
 
+use crate::{RunStatus, report::Reporter};
+
 const PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PROXIES: usize = 256;
 const CONCURRENT_PROBES: usize = 8;
 
-pub async fn check_file(path: &Path, output: Option<&Path>) -> Result<u8> {
+pub async fn check_file(
+    path: &Path,
+    output: Option<&Path>,
+    reporter: &dyn Reporter,
+) -> Result<RunStatus> {
     let contents = read_list(path)?;
     let entries = contents
         .trim_start_matches('\u{feff}')
@@ -37,7 +49,7 @@ pub async fn check_file(path: &Path, output: Option<&Path>) -> Result<u8> {
         "The proxy list may contain at most {MAX_PROXIES} entries."
     );
 
-    println!("Testing {} proxy entries.", entries.len());
+    reporter.info(&format!("Testing {} proxy entries.", entries.len()));
     let mut working = Vec::new();
     let mut reports = stream::iter(entries.iter().copied())
         .map(|(line, entry)| async move {
@@ -56,23 +68,32 @@ pub async fn check_file(path: &Path, output: Option<&Path>) -> Result<u8> {
         .buffered(CONCURRENT_PROBES);
 
     while let Some((entry, report)) = reports.next().await {
-        println!("{report}");
         if let Some(entry) = entry {
+            reporter.success(&report);
             working.push(entry);
+        } else {
+            reporter.error(&report);
         }
     }
 
     let failed = entries.len() - working.len();
-    println!("{} healthy, {failed} failed.", working.len());
+    reporter.info(&format!("{} healthy, {failed} failed.", working.len()));
     if let Some(output) = output {
         if working.is_empty() {
-            println!("No healthy entries to export.");
+            reporter.warn("No healthy entries to export.");
         } else {
             export_working(output, &working)?;
-            println!("Exported {} healthy proxy entries.", working.len());
+            reporter.success(&format!(
+                "Exported {} healthy proxy entries.",
+                working.len()
+            ));
         }
     }
-    Ok(u8::from(failed != 0))
+    Ok(if failed == 0 {
+        RunStatus::Success
+    } else {
+        RunStatus::Failed
+    })
 }
 
 fn export_working(path: &Path, entries: &[&str]) -> Result<()> {
@@ -194,7 +215,7 @@ async fn probe(url: Url) -> (bool, String) {
     let Ok(proxy) = Proxy::all(url) else {
         return (false, "invalid proxy configuration".into());
     };
-    let Ok(client) = crate::http_client_builder().proxy(proxy).build() else {
+    let Ok(client) = crate::http::builder().proxy(proxy).build() else {
         return (false, "could not initialize proxy client".into());
     };
 

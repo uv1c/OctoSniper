@@ -1,22 +1,31 @@
+//! The guided terminal menu.
+
 use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
+    time::Duration,
 };
 
 use anyhow::{Result, bail, ensure};
-use chrono::{TimeDelta, Utc};
-use uuid::Uuid;
+use chrono::TimeDelta;
+use octosniper::{
+    RunStatus, accounts,
+    api::Minecraft,
+    benchmark,
+    drops::{self, DropWindow},
+    format::{plan_lines, utc, window_lines},
+    http, network, proxies,
+    report::Session,
+    snipe::{
+        self, LiveAccount, ScheduledRun, setup,
+        watch::{self, WatchOptions, WatchTarget},
+    },
+    timing::{Clock, NAMEMC_GUARD, Plan, Timing, sync},
+};
 
-use crate::{
-    Scenario, Timing, accounts, benchmark, can_start_before_clock_check, check_account,
-    claim_group::LiveAccount,
-    clock_check, default_list_path, drops,
-    drops::DropWindow,
-    http_client, live,
-    minecraft::Minecraft,
-    parse_name, parse_time, preview_timing, proxies, read_token,
-    schedule::{Clock, NAMEMC_GUARD, Plan},
-    show_plan, show_window, simulate, time_sync, utc,
+use super::{
+    Scenario, Terminal, availability, check_account, clock_check, ctrl_c, default_list_path,
+    lookup, parse_name, parse_time, print_lines, read_token,
 };
 
 const TITLE: &str = r"  ___    ____  _____   ___   ____   _   _  ___  ____   _____  ____
@@ -37,7 +46,7 @@ macro_rules! menu_line {
     };
 }
 
-pub async fn run() -> Result<u8> {
+pub async fn run() -> Result<RunStatus> {
     let mut page = 1;
     loop {
         if io::stdout().is_terminal() {
@@ -51,13 +60,13 @@ pub async fn run() -> Result<u8> {
         print_footer(page);
 
         let Some(choice) = shell_prompt()? else {
-            return Ok(0);
+            return Ok(RunStatus::Success);
         };
         if choice.is_empty() {
             continue;
         }
         match choice.to_ascii_lowercase().as_str() {
-            "e" => return Ok(0),
+            "e" => return Ok(RunStatus::Success),
             "n" if page == 1 => {
                 page = 2;
                 continue;
@@ -73,18 +82,18 @@ pub async fn run() -> Result<u8> {
             continue;
         };
         let result = match (page, number) {
-            (_, 0) => return Ok(0),
+            (_, 0) => return Ok(RunStatus::Success),
             (1, 1) => schedule_name().await,
             (1, 2) => account_check().await,
-            (1, 3) => simulate(Scenario::Success).await.map(|_| ()),
+            (1, 3) => snipe::simulate(Scenario::Success.outcome(), &Terminal)
+                .await
+                .map(|_| ()),
             (1, 4) => clock_check().await.map(|_| ()),
-            (1, 5) => benchmark::run(benchmark::DEFAULT_SAMPLES).await.map(|_| ()),
-            (1, 6 | 9) => {
-                println!("Coming soon.");
-                Ok(())
-            }
+            (1, 5) => benchmark::run(40, &Terminal).await.map(|_| ()),
+            (1, 6) => network_ping().await,
             (1, 7) => check_token_list().await,
             (1, 8) => test_proxies().await,
+            (1, 9) => watch_name().await,
             (2, 10) => {
                 timing_guide();
                 Ok(())
@@ -94,8 +103,10 @@ pub async fn run() -> Result<u8> {
                 about();
                 Ok(())
             }
-            (2, 13..=15) => {
-                println!("Coming soon.");
+            (2, 13) => name_availability().await,
+            (2, 14) => name_lookup().await,
+            (2, 15) => {
+                methods_guide();
                 Ok(())
             }
             _ => {
@@ -156,23 +167,23 @@ fn print_tools_page() {
     );
     menu_row(
         &cell("03", "Offline preview"),
-        &cell("06", "Coming soon..."),
-        &cell("09", "Coming soon..."),
+        &cell("06", "Network ping"),
+        &cell("09", "Watch a name"),
     );
     anstream::println!();
 }
 
 fn print_info_page() {
-    print_section_headers("GUIDE", "ABOUT", "SYSTEM");
+    print_section_headers("GUIDE", "ABOUT", "NAMES");
     menu_row(
         &cell("10", "Timing guide"),
         &cell("12", "About OctoSniper"),
-        &cell("14", "Coming soon..."),
+        &cell("14", "Look up owner"),
     );
     menu_row(
         &cell("11", "File locations"),
-        &cell("13", "Coming soon..."),
-        &cell("15", "Coming soon..."),
+        &cell("13", "Availability"),
+        &cell("15", "Claim methods"),
     );
     anstream::println!();
 }
@@ -249,6 +260,16 @@ fn timing_guide() {
     println!("  guarded. Keep the app running with tokens that remain valid at the later time.");
 }
 
+fn methods_guide() {
+    section("CLAIM METHODS");
+    println!("  Rename          Accounts with a Java profile change their name (PUT).");
+    println!("  Profile create  Accounts without a profile yet create it with the name (POST).");
+    println!("                  Token lists detect this automatically for each account.");
+    println!("  Scheduled       Claim at an exact time, a short range, or a guarded drop window.");
+    println!("  Watch           Poll availability and claim the moment the name frees up.");
+    println!("  Details in docs/methods.md.");
+}
+
 fn file_locations() -> Result<()> {
     section("FILE LOCATIONS");
     println!("  Tokens   {}", default_list_path("tokens.txt")?.display());
@@ -279,7 +300,7 @@ async fn test_proxies() -> Result<()> {
         Some("1") => Some(working),
         Some(path) => Some(file_path(path)),
     };
-    proxies::check_file(&path, output.as_deref()).await?;
+    proxies::check_file(&path, output.as_deref(), &Terminal).await?;
     Ok(())
 }
 
@@ -322,49 +343,30 @@ async fn check_token_list() -> Result<()> {
     section("TEST BEARER TOKENS");
     println!("Save one Minecraft Services bearer token per line in tokens.txt.");
     if let Some(path) = list_path("tokens.txt")? {
-        accounts::check_file(&path, http_client()?).await?;
+        accounts::check_file(&path, http::client()?, &Terminal).await?;
     }
     Ok(())
 }
 
-async fn choose_live_accounts(target: &str) -> Result<Option<Vec<(LiveAccount, String)>>> {
+async fn choose_live_accounts(target: &str) -> Result<Option<Vec<LiveAccount>>> {
     section("CHOOSE ACCOUNTS");
     loop {
         menu_line!("  1  Paste one token");
-        menu_line!("  2  Use all eligible profiles from tokens.txt");
+        menu_line!("  2  Use all eligible accounts from tokens.txt");
         menu_line!("  0  Back to main menu");
         match prompt("Choose 0–2 > ")?.as_deref() {
             None | Some("" | "0") => return Ok(None),
             Some("1") => {
-                let minecraft = Minecraft::new(http_client()?, read_token(false)?)?;
-                let profile = minecraft.profile().await?;
-                let id = Uuid::parse_str(&profile.id)?;
-                ensure!(
-                    !profile.name.eq_ignore_ascii_case(target),
-                    "This account already has the requested name."
-                );
-                return Ok(Some(vec![(LiveAccount { id, minecraft }, profile.name)]));
+                let minecraft = Minecraft::new(http::client()?, read_token(false)?)?;
+                let account = setup::single_account(minecraft, target).await?;
+                return Ok(Some(vec![account]));
             }
             Some("2") => {
                 let Some(path) = list_path("tokens.txt")? else {
                     continue;
                 };
-                let eligible = accounts::check_file(&path, http_client()?)
-                    .await?
-                    .into_eligible_accounts(target)?;
                 return Ok(Some(
-                    eligible
-                        .into_iter()
-                        .map(|account| {
-                            (
-                                LiveAccount {
-                                    id: account.id,
-                                    minecraft: account.minecraft,
-                                },
-                                account.profile.name,
-                            )
-                        })
-                        .collect(),
+                    setup::accounts_from_file(&path, target, &Terminal).await?,
                 ));
             }
             _ => println!("Choose one of the numbers above."),
@@ -390,11 +392,11 @@ async fn schedule_name() -> Result<()> {
     let mut timing = Timing::Absolute(None);
     let estimate = if name.len() == 3 {
         println!("Looking up {name} on 3NAME...");
-        timing = preview_timing().await;
+        timing = sync::preview(&Session::unlogged(&Terminal)).await;
         let clock = timing.current().unwrap_or_default();
-        match drops::lookup(&http_client()?, &name, || clock.now()).await {
+        match drops::lookup(&http::client()?, &name, || clock.now()).await {
             Ok(window) => {
-                show_window(&name, &window, "3NAME estimate");
+                print_lines(window_lines(&name, &window, "3NAME estimate"));
                 if window.end - window.start > TimeDelta::seconds(30) {
                     println!(
                         "This window spans over 30 seconds. Use the retry guard or choose a specific time below."
@@ -421,7 +423,7 @@ async fn schedule_name() -> Result<()> {
     if matches!(timing, Timing::Relative(_)) {
         println!("  Timing     Two minutes from selection");
     } else {
-        show_plan(&plan);
+        print_lines(plan_lines(&plan));
         if plan.slots.len() > 1 {
             println!(
                 "  If Minecraft reports the name unavailable, OctoSniper keeps retrying instead of waiting idly for the next bound."
@@ -444,20 +446,20 @@ async fn schedule_name() -> Result<()> {
 
     require_terminal()?;
     ensure!(
-        can_start_before_clock_check(&plan, timing),
+        plan.can_start(timing.earliest_now()),
         "That time has already passed."
     );
     let Some(accounts) = choose_live_accounts(&name).await? else {
         return Ok(());
     };
     ensure!(
-        can_start_before_clock_check(&plan, timing),
+        plan.can_start(timing.earliest_now()),
         "That time has already passed."
     );
 
-    section("CONFIRM LIVE RENAME");
-    for (account, profile) in &accounts {
-        println!("  Account  {profile} ({})", account.id);
+    section("CONFIRM LIVE CLAIM");
+    for account in &accounts {
+        println!("  Account  {}  ({})", account.label, account.method.label());
     }
     if accounts.len() > 1 {
         println!(
@@ -472,22 +474,35 @@ async fn schedule_name() -> Result<()> {
             (first - clock.now()).num_seconds().max(0)
         );
     } else if plan.slots.len() > 1 {
-        show_plan(&plan);
+        print_lines(plan_lines(&plan));
     } else {
         println!("  Time     {}", utc(first));
     }
-    if prompt("Type RENAME to confirm, or press Enter to cancel > ")?.as_deref() != Some("RENAME") {
-        println!("Live rename cancelled.");
+    if !confirmed()? {
         return Ok(());
     }
-    let accounts = accounts.into_iter().map(|(account, _)| account).collect();
-    live(accounts, &name, &plan, 10, timing).await?;
+    let run = ScheduledRun {
+        accounts,
+        name: &name,
+        plan: &plan,
+        interval: Duration::from_secs(10),
+        timing,
+    };
+    snipe::run_scheduled(run, &Terminal, ctrl_c()).await?;
     Ok(())
+}
+
+fn confirmed() -> Result<bool> {
+    if prompt("Type RENAME to confirm, or press Enter to cancel > ")?.as_deref() == Some("RENAME") {
+        return Ok(true);
+    }
+    println!("Live claim cancelled.");
+    Ok(false)
 }
 
 fn choose_time(estimate: Option<DropWindow>, timing: Timing) -> Result<Option<(Plan, Timing)>> {
     loop {
-        let now = timing.current().map_or_else(|_| Utc::now(), Clock::now);
+        let now = timing.now_or_system();
         let latest = estimate.map(|window| window.end).filter(|end| *end > now);
         let earliest = estimate
             .filter(|window| !window.in_progress && window.start < window.end)
@@ -544,10 +559,11 @@ fn choose_time(estimate: Option<DropWindow>, timing: Timing) -> Result<Option<(P
                 continue;
             }
         };
-        let earliest_now = timing
-            .current()
-            .map_or_else(|_| Utc::now() - time_sync::MAX_OFFSET, Clock::now);
-        if plan.slots.last().is_some_and(|time| *time > earliest_now) {
+        if plan
+            .slots
+            .last()
+            .is_some_and(|time| *time > timing.earliest_now())
+        {
             return Ok(Some((plan, timing)));
         }
         println!("That time has already passed. Choose another time.");
@@ -615,7 +631,7 @@ fn choose_manual_time(timing: Timing) -> Result<Option<Plan>> {
     println!("NameMC drop window (UTC)");
     println!("  Earliest  {}", utc(window.start));
     println!("  Latest    {}", utc(window.end));
-    let now = timing.current().map_or_else(|_| Utc::now(), Clock::now);
+    let now = timing.now_or_system();
     match Plan::from_namemc(window, now) {
         Ok(plan) => {
             if window.start <= now {
@@ -657,5 +673,95 @@ fn require_terminal() -> Result<()> {
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         "Open OctoSniper in a terminal to use a Minecraft account."
     );
+    Ok(())
+}
+
+async fn network_ping() -> Result<()> {
+    section("NETWORK PING");
+    network::probe(&http::client()?, network::DEFAULT_PROBES, &Terminal).await?;
+    println!("  Pass the suggested value to `snipe --lead` to send each request that much early.");
+    Ok(())
+}
+
+fn name_prompt() -> Result<Option<String>> {
+    loop {
+        let Some(value) = prompt("Java username (Enter to go back) > ")? else {
+            return Ok(None);
+        };
+        if value.is_empty() {
+            return Ok(None);
+        }
+        match parse_name(&value) {
+            Ok(name) => return Ok(Some(name)),
+            Err(error) => println!("{error}"),
+        }
+    }
+}
+
+async fn name_availability() -> Result<()> {
+    section("NAME AVAILABILITY");
+    require_terminal()?;
+    if let Some(name) = name_prompt()? {
+        availability(&name, false).await?;
+    }
+    Ok(())
+}
+
+async fn name_lookup() -> Result<()> {
+    section("LOOK UP OWNER");
+    if let Some(name) = name_prompt()? {
+        lookup(&name).await?;
+    }
+    Ok(())
+}
+
+async fn watch_name() -> Result<()> {
+    section("WATCH A NAME");
+    println!("  Checks availability every 30 seconds for up to 24 hours.");
+    let Some(name) = name_prompt()? else {
+        return Ok(());
+    };
+    require_terminal()?;
+    menu_line!("  1  Report only, using one pasted token");
+    menu_line!("  2  Claim it as soon as it frees up");
+    menu_line!("  0  Back to main menu");
+    let options = WatchOptions::default();
+    match prompt("Choose 0–2 > ")?.as_deref() {
+        Some("1") => {
+            let checker = Minecraft::new(http::client()?, read_token(false)?)?;
+            watch::run(
+                &name,
+                WatchTarget::Notify { checker: &checker },
+                &options,
+                &Terminal,
+                ctrl_c(),
+            )
+            .await?;
+        }
+        Some("2") => {
+            let Some(accounts) = choose_live_accounts(&name).await? else {
+                return Ok(());
+            };
+            section("CONFIRM LIVE WATCH");
+            for account in &accounts {
+                println!("  Account  {}  ({})", account.label, account.method.label());
+            }
+            println!("  Target   {name}");
+            if !confirmed()? {
+                return Ok(());
+            }
+            watch::run(
+                &name,
+                WatchTarget::Claim {
+                    accounts: &accounts,
+                },
+                &options,
+                &Terminal,
+                ctrl_c(),
+            )
+            .await?;
+        }
+        _ => {}
+    }
     Ok(())
 }

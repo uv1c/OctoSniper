@@ -1,3 +1,5 @@
+//! A verified UTC correction and how long it can be trusted.
+
 use std::{
     fmt::{self, Display},
     time::{Duration, Instant},
@@ -5,7 +7,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::{schedule::Clock, time_sync::ClockSample};
+use super::{Clock, ntp::ClockSample};
 
 const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const MAX_UNCERTAINTY: Duration = Duration::from_millis(350);
