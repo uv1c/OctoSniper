@@ -79,3 +79,9 @@ tmp/
 *.p12
 secrets/
 .secrets
+
+# Rust (from the GitHub template)
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
