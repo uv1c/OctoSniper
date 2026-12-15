@@ -11,14 +11,25 @@
 //! when the name turns available. Polls read availability with the first
 //! account's token and are spaced at least 10 seconds apart.
 //!
-//! Rate limits are waited out, never worked around:
-//! - An HTTP 429 on a poll pauses polling for the Retry-After time, or, when
+//! Checks are paced to stay under Minecraft's observed limits (see
+//! [`CHECK_LIMITS`]): about 2 checks per 30 seconds, 20 requests per 5 minutes
+//! per account and 40 checks per 24 hours per IP. The daily cap dominates, so
+//! the checks a run plans are spread evenly over its tracking period: a drop at
+//! a random moment in a window is then caught soonest on average. The count
+//! is kept per run; checks from other runs or tools on the same IP are not seen.
+//!
+//! A rate limit never ends a run. It is waited out, never worked around:
+//! - An HTTP 429 on a check pauses checks for the Retry-After time, or, when
 //!   Minecraft sends none, for a backoff that doubles from 30 seconds to 5 minutes.
 //! - An HTTP 429 on the claim itself waits the same way, checks the name again
-//!   and claims again while it is still available, up to three rounds.
-//! - A pause that would outlast the tracking period ends the run as rate limited.
+//!   and claims again while it is still available, as often as it takes.
+//! - When a pause or the check budget runs past the end of the tracking
+//!   period, the run waits it out and checks once more: a name that dropped
+//!   during the block is often still free. It keeps claiming while the name is
+//!   available, and stops at the first check that finds it taken, or
+//!   [`MAX_OVERTIME`] after the period ends.
 
-use std::{cell::Cell, future::Future, time::Duration};
+use std::{cell::Cell, collections::VecDeque, future::Future, time::Duration};
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -47,10 +58,23 @@ const REVERIFY_EVERY: Duration = Duration::from_secs(15 * 60);
 /// How long before the first poll the accounts are verified.
 const ARM_AHEAD: Duration = Duration::from_secs(60);
 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
-/// Claim rounds allowed when the claim itself is rate limited.
-const MAX_CLAIM_ROUNDS: u32 = 3;
+/// How long past the tracking period a run keeps waiting out rate limits.
+pub const MAX_OVERTIME: Duration = Duration::from_secs(24 * 3600);
 const BACKOFF_START: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// Most availability checks one run sends per rolling period. Taken a little
+/// under Minecraft's observed limits (~2–3 per 30 s, ~20 requests per 5 min
+/// per account, ~40 per 24 h per IP) to leave room for account reads.
+pub const CHECK_LIMITS: [(Duration, usize); 3] = [
+    (Duration::from_secs(30), 2),
+    (Duration::from_secs(5 * 60), 18),
+    (DAY, 40),
+];
+/// Checks a run plans to spread over its tracking period. The rest of the
+/// daily allowance is kept for re-checks after a rate-limited claim.
+pub const PLANNED_CHECKS: u32 = 36;
 
 pub struct WatchOptions {
     /// Time between availability checks. At least 10 seconds.
@@ -208,9 +232,10 @@ pub async fn run(
     options.validate()?;
     let span = Span::from_now(options.limit, options.every);
     let intro = format!(
-        "Checking {name} every {} seconds for up to {}.",
-        options.every.as_secs(),
-        human(options.limit)
+        "Checking {name} every {} for up to {}.{}",
+        seconds(span.every),
+        human(options.limit),
+        paced_note(&span, options.every)
     );
     drive(name, target, &span, &intro, reporter, cancel).await
 }
@@ -228,21 +253,24 @@ pub async fn run_window(
     let (from, until) = watch.bounds();
     let span = Span::between(from, until, watch.every);
     let intro = format!(
-        "Drop window for {name}: {} to {}. Checking every {} seconds from {} to {}.",
+        "Drop window for {name}: {} to {}. Checking every {} from {} to {}.{}",
         utc(watch.window.start),
         utc(watch.window.end),
-        watch.every.as_secs(),
+        seconds(span.every),
         utc(from.max(Utc::now())),
-        utc(until)
+        utc(until),
+        paced_note(&span, watch.every)
     );
     drive(name, target, &span, &intro, reporter, cancel).await
 }
 
-/// When to poll: from `begin`, every `every`, while the next poll is not past `end`.
+/// When to poll: from `begin`, every `every`, while the next poll is not past
+/// `end` and `limits` allow it.
 struct Span {
     begin: Instant,
     end: Instant,
     every: Duration,
+    limits: &'static [(Duration, usize)],
     /// Completes "{name} did not become available …".
     ended: String,
 }
@@ -253,7 +281,8 @@ impl Span {
         Self {
             begin: now,
             end: now + limit,
-            every,
+            every: paced(every, limit),
+            limits: &CHECK_LIMITS,
             ended: format!("within {}", human(limit)),
         }
     }
@@ -261,12 +290,38 @@ impl Span {
     fn between(from: DateTime<Utc>, until: DateTime<Utc>, every: Duration) -> Self {
         let (now_utc, now) = (Utc::now(), Instant::now());
         let at = |time: DateTime<Utc>| now + (time - now_utc).to_std().unwrap_or_default();
+        let (begin, end) = (at(from), at(until));
         Self {
-            begin: at(from),
-            end: at(until),
-            every,
+            begin,
+            end,
+            every: paced(every, end - begin),
+            limits: &CHECK_LIMITS,
             ended: "before its drop window closed".into(),
         }
+    }
+}
+
+/// Spacing that spreads [`PLANNED_CHECKS`] per day evenly over `length`, but
+/// never closer than `every`.
+fn paced(every: Duration, length: Duration) -> Duration {
+    every.max(length.min(DAY) / PLANNED_CHECKS)
+}
+
+fn paced_note(span: &Span, asked: Duration) -> String {
+    if span.every > asked {
+        format!(
+            " Spaced out to stay under about {} checks a day.",
+            CHECK_LIMITS[2].1
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn seconds(duration: Duration) -> String {
+    match duration.as_secs() {
+        secs if secs >= 120 => format!("{} min {} s", secs / 60, secs % 60),
+        secs => format!("{secs} seconds"),
     }
 }
 
@@ -341,22 +396,36 @@ async fn track(
 
     let mut errors = 0;
     let mut checks: u64 = 0;
-    let mut rounds = 0;
+    let mut budget = Budget::new(span.limits);
     loop {
+        let allowed = budget.earliest(next);
+        if allowed > next {
+            // Out of checks for now: like a 429, wait for room.
+            limited = true;
+            next = allowed;
+        }
         if next > span.end {
-            return Ok(if limited {
-                session.say(
-                    Level::Warn,
-                    format_args!("The rate limit outlasts the time left to track {name}."),
-                );
-                RunStatus::RateLimited
-            } else {
+            if !limited {
                 session.say(
                     Level::Warn,
                     format_args!("{name} did not become available {}.", span.ended),
                 );
-                RunStatus::Failed
-            });
+                return Ok(RunStatus::Failed);
+            }
+            if next > span.end + MAX_OVERTIME {
+                session.say(
+                    Level::Warn,
+                    format_args!(
+                        "Rate limits kept {name} from being checked for {} past the tracking period. Stopping.",
+                        human(MAX_OVERTIME)
+                    ),
+                );
+                return Ok(RunStatus::RateLimited);
+            }
+            session.warn(format_args!(
+                "Rate limited past the end of the tracking period. Checking {name} again in {}.",
+                seconds(next.saturating_duration_since(Instant::now()))
+            ));
         }
         wait_until(next, session).await;
         limited = false;
@@ -383,6 +452,7 @@ async fn track(
         }
 
         let poll = Instant::now();
+        budget.record(poll);
         next = poll + span.every;
         match checker.availability(name).await {
             Ok(Availability::Available) => {
@@ -391,7 +461,6 @@ async fn track(
                     session.say(Level::Success, format_args!("{name} is available now."));
                     return Ok(RunStatus::Success);
                 }
-                rounds += 1;
                 session.say(
                     Level::Success,
                     format_args!("{name} is available. Claiming."),
@@ -412,7 +481,7 @@ async fn track(
                     );
                 }
                 match batch.outcome {
-                    ClaimOutcome::RateLimited(retry_after) if rounds < MAX_CLAIM_ROUNDS => {
+                    ClaimOutcome::RateLimited(retry_after) => {
                         let pause = backoff.next(retry_after, span.every);
                         session.warn(format_args!(
                             "The claim was rate limited. Checking {name} again in {} seconds.",
@@ -435,6 +504,17 @@ async fn track(
                 errors = 0;
                 backoff.reset();
                 checks += 1;
+                if poll >= span.end {
+                    // A catch-up check after a rate limit: the period is over.
+                    session.say(
+                        Level::Warn,
+                        format_args!(
+                            "{name} is still taken. It did not become available {}.",
+                            span.ended
+                        ),
+                    );
+                    return Ok(RunStatus::Failed);
+                }
                 if checks == 1 || checks.is_multiple_of(20) {
                     session.show(
                         Level::Info,
@@ -483,6 +563,41 @@ impl Backoff {
 
     fn reset(&mut self) {
         self.strikes = 0;
+    }
+}
+
+/// Rolling counts of the checks sent, against per-period caps.
+struct Budget {
+    limits: &'static [(Duration, usize)],
+    sent: VecDeque<Instant>,
+}
+
+impl Budget {
+    fn new(limits: &'static [(Duration, usize)]) -> Self {
+        Self {
+            limits,
+            sent: VecDeque::new(),
+        }
+    }
+
+    /// The first moment at or after `at` when one more check fits every cap.
+    fn earliest(&self, at: Instant) -> Instant {
+        self.limits
+            .iter()
+            .filter(|(_, most)| *most > 0 && self.sent.len() >= *most)
+            .map(|(period, most)| self.sent[self.sent.len() - most] + *period)
+            .fold(at, Instant::max)
+    }
+
+    fn record(&mut self, at: Instant) {
+        self.sent.push_back(at);
+        let longest = self.limits.iter().map(|(period, _)| *period).max();
+        while let (Some(first), Some(longest)) = (self.sent.front(), longest) {
+            if at.duration_since(*first) < longest {
+                break;
+            }
+            self.sent.pop_front();
+        }
     }
 }
 
@@ -605,13 +720,13 @@ mod tests {
             begin: now,
             end: now + length,
             every,
+            limits: &[],
             ended: "in the test".into(),
         }
     }
 
     // The fixture server writes the status line verbatim, so a header can ride along.
     const LIMITED_NOW: &str = "429 Too Many Requests\r\nRetry-After: 0";
-    const LIMITED_LONG: &str = "429 Too Many Requests\r\nRetry-After: 5";
 
     #[test]
     fn rejects_fast_polling_and_long_watches() {
@@ -829,19 +944,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_when_the_rate_limit_outlasts_the_window() {
-        let (origin, server) = serve(vec![(LIMITED_LONG, "")]);
+    async fn checks_again_when_a_rate_limit_outlasts_the_window() {
+        let (origin, server) = serve(vec![
+            ("429 Too Many Requests\r\nRetry-After: 1", ""),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+        ]);
         let checker = minecraft(&origin);
+        let started = Instant::now();
         let status = track(
             "Test_Name",
             &WatchTarget::Notify { checker: &checker },
-            &span_for(Duration::from_secs(1), Duration::from_millis(20)),
+            &span_for(Duration::from_millis(100), Duration::from_millis(20)),
             &Cell::new(false),
             &Session::unlogged(&Silent),
         )
         .await
         .unwrap();
-        assert_eq!(status, RunStatus::RateLimited);
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(status, RunStatus::Success, "caught after the window closed");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "Retry-After honored"
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stops_after_the_catch_up_check_finds_it_taken() {
+        let (origin, server) = serve(vec![
+            ("429 Too Many Requests\r\nRetry-After: 1", ""),
+            ("200 OK", r#"{"status":"DUPLICATE"}"#),
+        ]);
+        let checker = minecraft(&origin);
+        let status = track(
+            "Test_Name",
+            &WatchTarget::Notify { checker: &checker },
+            &span_for(Duration::from_millis(100), Duration::from_millis(20)),
+            &Cell::new(false),
+            &Session::unlogged(&Silent),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn keeps_claiming_through_repeated_rate_limits() {
+        let (origin, server) = serve(vec![
+            ("404 Not Found", ""),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+            (LIMITED_NOW, ""),
+            ("404 Not Found", ""),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+            (LIMITED_NOW, ""),
+            ("404 Not Found", ""),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+            (LIMITED_NOW, ""),
+            ("404 Not Found", ""),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+            (
+                "200 OK",
+                r#"{"id":"853c80ef3c3749fdaa49938b674adae6","name":"Test_Name"}"#,
+            ),
+        ]);
+        let accounts = [LiveAccount::create("fresh account", minecraft(&origin))];
+        let status = track(
+            "Test_Name",
+            &WatchTarget::Claim {
+                accounts: &accounts,
+            },
+            &fast_span(),
+            &Cell::new(false),
+            &Session::unlogged(&Silent),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, RunStatus::Success, "claimed on the fourth round");
+        assert_eq!(server.join().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn spacing_spreads_the_daily_checks_over_the_period() {
+        // 20-minute window plus 3-minute guards: 26 min / 36 checks.
+        let window = Duration::from_secs(26 * 60);
+        assert_eq!(paced(MIN_INTERVAL, window), window / PLANNED_CHECKS);
+        // A short window keeps the requested spacing.
+        assert_eq!(paced(MIN_INTERVAL, Duration::from_secs(300)), MIN_INTERVAL);
+        // Long watches are paced per day, not per whole period.
+        assert_eq!(
+            paced(MIN_INTERVAL, 3 * DAY),
+            DAY / PLANNED_CHECKS,
+            "40 a day, whatever the length"
+        );
+    }
+
+    #[test]
+    fn budget_holds_each_cap() {
+        static LIMITS: [(Duration, usize); 2] =
+            [(Duration::from_secs(30), 2), (Duration::from_secs(300), 3)];
+        let start = Instant::now();
+        let mut budget = Budget::new(&LIMITS);
+        assert_eq!(budget.earliest(start), start);
+        budget.record(start);
+        budget.record(start + Duration::from_secs(10));
+        // Two in 30 s: the third waits until the first leaves the period.
+        assert_eq!(
+            budget.earliest(start + Duration::from_secs(20)),
+            start + Duration::from_secs(30)
+        );
+        budget.record(start + Duration::from_secs(30));
+        // Three in 5 min: the fourth waits until the first is 5 min old.
+        assert_eq!(
+            budget.earliest(start + Duration::from_secs(60)),
+            start + Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_check_budget_instead_of_stopping() {
+        static ONE_PER_300_MS: [(Duration, usize); 1] = [(Duration::from_millis(300), 1)];
+        let (origin, server) = serve(vec![
+            ("200 OK", r#"{"status":"DUPLICATE"}"#),
+            ("200 OK", r#"{"status":"AVAILABLE"}"#),
+        ]);
+        let checker = minecraft(&origin);
+        let span = Span {
+            limits: &ONE_PER_300_MS,
+            ..span_for(Duration::from_millis(100), Duration::from_millis(20))
+        };
+        let status = track(
+            "Test_Name",
+            &WatchTarget::Notify { checker: &checker },
+            &span,
+            &Cell::new(false),
+            &Session::unlogged(&Silent),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 }

@@ -178,7 +178,7 @@ ApplicationWindow {
                     selectByMouse: true
                 }
 
-                Label { text: "Check every (s)"; visible: everyBox.visible }
+                Label { text: "Check at most every (s)"; visible: everyBox.visible }
                 SpinBox {
                     id: everyBox
                     visible: timingBox.watching

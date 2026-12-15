@@ -42,7 +42,7 @@ When a name drops sometime between two bounds, which NameMC shows as a *Drop Win
 
 ### Watch mode
 
-No known drop time? `watch` checks Minecraft's availability endpoint at a polite interval (30 s by default, 10 s minimum) and claims as soon as the name turns `AVAILABLE`.
+No known drop time? `watch` checks Minecraft's availability endpoint and claims as soon as the name turns `AVAILABLE`. Checks are spread to fit the [check budget](#check-budget): a 24-hour watch checks about every 40 minutes.
 
 ```sh
 octosniper watch TargetName --tokens-file tokens.txt                 # report only
@@ -65,17 +65,41 @@ octosniper watch Ab9 --live --tokens-file tokens.txt --three-name   # 3NAME esti
 In the menu (09) and the desktop app, pick a NameMC or 3NAME window instead.
 
 - Nothing is sent before the window. Accounts are verified a minute before polling starts.
-- Polling runs from `--guard` seconds (default 180) before the window opens to `--guard` seconds after it closes, every 10 seconds unless `--every` says otherwise.
+- Polling runs from `--guard` seconds (default 180) before the window opens to `--guard` seconds after it closes. The checks are spread evenly over that period (see below), never closer than `--every` (default 10 s).
 - The window can be up to 7 days ahead. If it is already open, polling starts at once.
 - The window start is read against this computer's clock; the guard covers ordinary drift.
 
+### Check budget
+
+Observed Minecraft limits on availability checks (approximate, and Mojang does not publish them):
+
+| Period | Limit |
+|---|---|
+| 30 seconds | ~2–3 checks |
+| 5 minutes (per account) | ~20 requests |
+| 24 hours (per IP) | ~40 checks |
+
+A watch run never sends more than 2 checks per 30 s, 18 per 5 min, or 40 per 24 h. The daily cap is the one that matters, so a run plans 36 checks per day of tracking and spreads them evenly, keeping 4 for re-checks after a rate-limited claim. Even spacing gets to a drop at a random moment in the window soonest on average.
+
+| Tracking period | Spacing |
+|---|---|
+| 5 min or less | 10 s (the minimum) |
+| 20 min window + 3 min guards | ~43 s |
+| 1 h | 100 s |
+| 24 h or more | 40 min |
+
+The count is kept per run. Checks from other runs, other tools, or other computers on the same IP are not seen, so leave room for them. If a run uses its checks early, it waits until the budget has room again rather than stopping.
+
+Narrow windows are worth more than wide ones: the shorter the tracking period, the closer together the checks.
+
 ### Rate limits in watch mode
 
-Rate limits are waited out, never worked around (no proxy or token rotation):
+A rate limit never ends a watch. It is waited out, never worked around (no proxy or token rotation):
 
 - An HTTP 429 on a check pauses checks for the Retry-After time. Without one, the pause doubles from 30 seconds up to 5 minutes, and resets after a normal answer.
-- An HTTP 429 on the claim waits the same way, checks the name again, and claims again while it is still free: up to three claim rounds.
-- If a pause would run past the end of the tracking period, the run stops with exit code 3 (rate limited) rather than 1, so you know the drop may have been missed.
+- An HTTP 429 on the claim waits the same way, checks the name again, and claims again while it is still free, as many times as it takes.
+- If a pause or the check budget runs past the end of the tracking period, the run waits it out and checks once more, since a name that dropped during the block is often still free. It keeps claiming while the name is available and stops at the first check that finds it taken (exit code 1).
+- It gives up only if rate limits block every check for 24 hours past the end of the period (exit code 3).
 
 ### Name lookups
 

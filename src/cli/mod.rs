@@ -100,7 +100,8 @@ enum Command {
         /// Seconds of polling before a drop window opens and after it closes
         #[arg(long, default_value_t = 180, value_name = "SECONDS", value_parser = clap::value_parser!(u16).range(0..=1800))]
         guard: u16,
-        /// Seconds between availability checks (10 minimum). Default 30, or 10 in a drop window
+        /// Minimum seconds between checks (default 30, or 10 in a drop window). Checks are
+        /// spread further apart to stay under about 40 a day
         #[arg(long, value_parser = clap::value_parser!(u16).range(10..=3600))]
         every: Option<u16>,
         /// Give up after this many minutes (up to 7 days, default 1440). Not with a drop window

@@ -52,7 +52,7 @@ octosniper watch NAME (--at TIME [--until TIME] | --three-name) [--guard 0-1800]
 | `--at`, `--until` | Track this drop window. Times are RFC 3339 with an offset, or Unix milliseconds. |
 | `--three-name` | Track the 3NAME drop window estimate (three-character names). |
 | `--guard` | Seconds of polling before the window opens and after it closes (default 180). |
-| `--every` | Seconds between checks: default 30, or 10 inside a drop window. |
+| `--every` | Minimum seconds between checks: default 30, or 10 inside a drop window. Checks are spread further to fit the [check budget](methods.md#check-budget). |
 | `--minutes` | Without a window: give up after this long (default 1440). Not allowed with a window. |
 
 See [Tracking a drop window](methods.md#tracking-a-drop-window) and [Rate limits in watch mode](methods.md#rate-limits-in-watch-mode).

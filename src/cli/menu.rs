@@ -761,8 +761,8 @@ async fn watch_name() -> Result<()> {
 
 /// Asks when the name drops. `Some(None)` means no known window: watch for 24 hours.
 async fn choose_watch_window(name: &str) -> Result<Option<Option<DropWatch>>> {
-    menu_line!("  1  No known drop time (check every 30 s for 24 h)");
-    menu_line!("  2  NameMC drop window (check every 10 s through the window)");
+    menu_line!("  1  No known drop time (watch for up to 24 h)");
+    menu_line!("  2  NameMC drop window (checks spread through the window)");
     menu_line!("  3  3NAME estimate (three-character names)");
     menu_line!("  0  Back to main menu");
     let source = match prompt("Choose 0–3 > ")?.as_deref() {
