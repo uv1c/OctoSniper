@@ -541,6 +541,28 @@ async fn track(
                 );
             }
         }
+
+        // Refresh the prepared claims immediately after a poll rather than
+        // delaying the next scheduled check.
+        if let Some(accounts) = accounts
+            && verified_at.elapsed() >= REVERIFY_EVERY
+        {
+            match arm(accounts, name, session).await? {
+                Ok(ready) => {
+                    armed = ready;
+                    verified_at = Instant::now();
+                }
+                Err(retry_after) => {
+                    let pause = backoff.next(retry_after, span.every);
+                    session.warn(format_args!(
+                        "Account checks were rate limited. Waiting {} seconds.",
+                        pause.as_secs()
+                    ));
+                    next = Instant::now() + pause;
+                    limited = true;
+                }
+            }
+        }
     }
 }
 

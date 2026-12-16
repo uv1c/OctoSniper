@@ -165,13 +165,26 @@ fn dispatch_delay(wall_delay: TimeDelta, spacing: Duration) -> Option<Duration> 
 }
 
 fn finish_at(deadline: Instant) {
+    // If an OS sleep overshoots badly (coarse timer resolution), spin for the
+    // rest instead of asking for another short sleep that could wake past the
+    // deadline.
+    let mut overshoot = Duration::ZERO;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining <= SPIN_TAIL {
             break;
         }
         // Even a 50% overshoot of a third of the remaining time stays early.
-        std::thread::sleep((remaining - SPIN_TAIL) / 3);
+        let chunk = (remaining - SPIN_TAIL) / 3;
+        if chunk <= overshoot {
+            break;
+        }
+        let started = Instant::now();
+        std::thread::sleep(chunk);
+        let slept = started.elapsed();
+        if slept > chunk + chunk / 2 {
+            overshoot = overshoot.max(slept - chunk);
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();

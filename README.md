@@ -4,7 +4,7 @@ OctoSniper claims Minecraft Java Edition usernames for your own accounts at prec
 
 - **Methods:** rename existing profiles, or claim by creating the profile on accounts that never picked a name. Time claims to an exact moment, a short range, a guarded NameMC/3NAME drop window, or watch a name and claim it the moment it frees up.
 - **Speed:** requests are prebuilt and sent within tens of microseconds of their slot, the account group shares one warm HTTP/2 connection, `--lead` offsets network latency, and NTP-verified UTC keeps the schedule honest.
-- **Safety:** nothing is sent without `--live` or a typed `RENAME` confirmation. Accounts are re-verified before every burst, requests from a run stay at least 10 seconds apart, runs stop on HTTP 429, and logs never contain tokens.
+- **Safety:** no claim request is sent without `--live` or a typed `RENAME` confirmation. Accounts are re-verified before every burst, requests from a run stay at least 10 seconds apart, account checks and scheduled claims stop on HTTP 429 (watch waits out rate limits within its budget), and logs never contain tokens.
 
 ## Quick start
 
@@ -23,8 +23,9 @@ octosniper watch TargetName --live --tokens-file tokens.txt
 
 - [Getting started](docs/getting-started.md): install, build, get a token
 - [Claim methods](docs/methods.md): rename vs. profile creation, exact time, drop windows, watch mode
+- [API and network reference](docs/api.md): Minecraft Services endpoints, auth, response/error mapping, rate limits, 3NAME/NTP/proxy behavior
 - [Desktop app](docs/gui.md)
-- [Command reference](docs/cli.md): commands, flags, exit codes, file locations
+- [Command reference](docs/cli.md): commands, flags, environment variables, exit codes, file locations
 - [Timing and speed](docs/timing.md)
 - [Architecture](docs/architecture.md): for contributors
 

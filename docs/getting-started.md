@@ -43,11 +43,30 @@ OctoSniper acts on your own Minecraft Java Edition accounts through a Minecraft 
 2. Open the browser's developer tools on the **Network** tab and find the request to `api.minecraftservices.com` (for example `GET /minecraft/profile/namechange`).
 3. Copy the value after `Bearer ` in its `Authorization` header.
 
-Tokens expire after about 24 hours. Use a token that will still be valid when the claim runs.
+Tokens expire after about 24 hours. Use a token that will still be valid when
+the claim runs. OctoSniper accepts an optional `Bearer ` prefix when you paste a
+token or put one in a file, requires the token to be at most 8192 bytes of
+letters, digits and `- . _ ~ + /` (optionally ending in `=`), keeps tokens in
+zeroizing buffers and never prints them in output or logs. Full rules are in
+[Bearer token rules](api.md#bearer-token-rules).
 
-For several accounts, copy `tokens.txt.example` to `tokens.txt` and put one token per line, up to 64. A `Bearer ` prefix is optional; blank lines and `#` comments are ignored. OctoSniper looks for `tokens.txt` in the working folder first, then next to the executable. Keep this file private.
+For one-off commands, the token can also come from `--token-stdin`, the
+`OCTOSNIPER_TOKEN` environment variable, or a hidden terminal prompt (in that
+order; the desktop app uses only its text fields). See
+[Single-token source](cli.md#single-token-source).
 
-An account that owns Java Edition but has **never picked a name** works too: OctoSniper detects it and claims by creating the profile. See [Claim methods](methods.md).
+For several accounts, copy `tokens.txt.example` to `tokens.txt` and put one
+token per line, up to 64 entries. The file must be regular UTF-8, at most
+128 KiB; a leading BOM, blank lines and lines starting with `#` are ignored,
+and a `Bearer ` prefix is optional. OctoSniper looks for `tokens.txt` in the
+working folder first, then next to the executable. Keep this file private;
+duplicate tokens and duplicate Java profile UUIDs are detected and later
+lines skipped.
+
+An account that owns Java Edition but has **never picked a name** works too:
+OctoSniper detects it and claims by creating the profile. See
+[Claim methods](methods.md) and the [API reference](api.md) for every endpoint
+and limit.
 
 ## First run
 
@@ -59,4 +78,9 @@ octosniper check-tokens tokens.txt  # validate your tokens
 octosniper snipe TargetName --at 2030-06-01T18:00:00Z   # offline preview
 ```
 
-Nothing is sent to your account until you add `--live` (CLI) or type `RENAME` to confirm (menu and desktop app).
+No claim request is sent to your account until you add `--live` (CLI) or type
+`RENAME` to confirm (menu and desktop app). Offline previews and simulations
+send no account requests (3NAME/NameMC previews may check NTP or look up
+3NAME), while report-only `watch` and diagnostic commands such as
+`check-tokens`, `available` and `ping` do make network requests as described in
+the [Command reference](cli.md).
